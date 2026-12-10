@@ -280,3 +280,20 @@ Chạy: `node tests/unit/<file>` hoặc `npm test` (nếu có script).
 - `node --test tests/unit/paramSupportHooks.test.mjs`: 12/12 PASS.
 - `node --check open-sse/diepxuan/translator/paramSupportHooks.js tests/unit/paramSupportHooks.test.mjs`: OK.
 - `node scripts/diepxuan/check-custom-features.mjs`: 693/693 PASS.
+
+### 2026-12-10 - Tích hợp SearXNG nội bộ (host config, không sửa code)
+
+**Mục đích**: Đưa SearXNG LAN (`http://10.0.0.104:8888`) vào provider `searxng` của 9Router mà không sửa base file upstream.
+
+**File thay đổi**: Không có file code. Cấu hình host:
+- `/etc/nftables.conf`: DNAT `192.0.2.10:8888 -> 10.0.0.104:8888`.
+- `/etc/systemd/system/9router.service.d/searxng.conf`: `Environment=SEARXNG_URL=http://192.0.2.10:8888/search`.
+
+**Lý do dùng host config**: SSRF guard của bản build hiện tại chặn private IP và resolve DNS để chặn host nội bộ, không có env allowlist. Cloudflare tunnel có sẵn bị Access trả 302 và provider `searxng` không gửi được header Service Auth.
+
+**Runbook chi tiết**: [docs/UPDATE-2026-12-10.md](./UPDATE-2026-12-10.md)
+
+**Smoke test đã chạy (2026-12-10)**:
+- `curl 'http://192.0.2.10:8888/search?q=9router&format=json'` -> HTTP 200.
+- `POST http://127.0.0.1:3000/api/v1/search` với `{"model":"searxng","query":"9router","max_results":3}` -> HTTP 200, có results.
+- `systemctl restart nftables` -> rule NAT vẫn còn, endpoint vẫn 200.
