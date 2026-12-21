@@ -297,3 +297,29 @@ Chạy: `node tests/unit/<file>` hoặc `npm test` (nếu có script).
 - `curl 'http://192.0.2.10:8888/search?q=9router&format=json'` -> HTTP 200.
 - `POST http://127.0.0.1:3000/api/v1/search` với `{"model":"searxng","query":"9router","max_results":3}` -> HTTP 200, có results.
 - `systemctl restart nftables` -> rule NAT vẫn còn, endpoint vẫn 200.
+
+### 2026-12-20 - Cập nhật danh sách model free của NVIDIA NIM (fork layer)
+
+**Mục đích**: Kiểm tra model free của NVIDIA NIM (https://integrate.api.nvidia.com/v1/models) bằng lời gọi chat/completions với API key đã có, rồi cập nhật danh sách model trong provider fork `open-sse/diepxuan/registry/nvidia.js`.
+
+**File thay đổi**:
+- `open-sse/diepxuan/registry/nvidia.js`: cập nhật `REMOVED_MODEL_IDS` (thêm model đã EOL/removed: `minimaxai/minimax-m3`, `z-ai/glm-5.2`, `deepseek-ai/deepseek-v4-pro`, `deepseek-ai/deepseek-v4-flash`, `moonshotai/kimi-k2.6`, `nvidia/nemotron-3-ultra-550b-a55b`, `openai/gpt-oss-20b` - xác nhận 410 Gone qua API) và thay `ADDITIONAL_MODELS` bằng các model đã verified hoạt động (HTTP 200 qua /v1/chat/completions).
+
+**Model đã verified hoạt động (HTTP 200)**:
+- `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
+- `nvidia/nemotron-3.5-lightning-30b-a3b`
+- `nvidia/nemotron-3.5-super-vl-120b-a12b` (kind: imageToText, params: ["image"])
+- `poolside/laguna-xs-2.1`
+- `qwen/qwen4-35b-a3b`
+- `thinkingmachines/inkling-2-mini`
+- `thinkingmachines/inkling-2-small`
+- `z-ai/glm-5.3-flash`
+
+**Model đã loại bỏ** (không hoạt động: 404/400/timeout trong test chat, hoặc 410 Gone): `bigcode/starcoder2-15b`, `fastino/gliner2-pii`, `google/gemma-3-4b-it`, `google/gemma-3-12b-it`, `minimaxai/minimax-m3.1-flash`, `moonshotai/kimi-k3.1-pro`, `nvidia/ai-synthetic-video-detector`, `nvidia/cosmos-reason2-8b`, `nvidia/embed-qa-4`, `nvidia/ising-calibration-1.5-31b`, `nvidia/llama-3.1-nemoguard-8b-topic-control`, `nvidia/llama-3.1-nemotron-safety-guard-8b-v3`, `nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1`, `nvidia/llama-3.2-nv-embedqa-1b-v1`, `nvidia/nemotron-3.5-bolt-e4b`, `nvidia/nemotron-3.5-decision-8b`, `nvidia/nemotron-3.5-embed-1b`, `nvidia/nemotron-3.5-embed-8b`, `nvidia/nv-embedqa-mistral-7b-v2`, `nvidia/nvclip`, `nvidia/riva-translate-4b-instruct-v2`, `perplexity-ai/pplx-decider-v1.3`, `snowflake/arctic-embed-l`, `stepfun-ai/step-5-preview`, `openai/gpt-oss-20b` (410 Gone), `openai/gpt-oss-120b`, các model base cũ (minimaxai/minimax-m2.7, z-ai/glm-5.2, deepseek-ai/deepseek-v4-pro, deepseek-ai/deepseek-v4-flash, moonshotai/kimi-k2.6, nvidia/nemotron-3-ultra-550b-a55b).
+
+**Smoke test đã chạy (2026-12-20)**:
+- `curl -H "Authorization: Bearer $KEY" https://integrate.api.nvidia.com/v1/models` -> HTTP 200, 33 model.
+- Test chat/completions (simple prompt, max_tokens=16) cho từng model id -> các model trên trả HTTP 200; các model còn lại 404/400/timeout/410.
+- `node scripts/diepxuan/check-custom-features.mjs`: 693/693 PASS.
+- `npm run build`: PASS.
+- `node --check open-sse/diepxuan/registry/nvidia.js`: OK.
