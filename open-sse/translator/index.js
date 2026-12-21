@@ -310,3 +310,4 @@ import "./response/cursor-to-openai.js";
 import "./response/ollama-to-openai.js";
 import "./response/commandcode-to-openai.js";
 import "./response/kiro-to-claude.js";
+register("diepxuan-custom", "openai", (model, body, stream, credentials) => body);
