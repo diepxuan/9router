@@ -460,3 +460,9 @@ Ngữ cảnh: sau khi overlay đã lên `main`, rà lại từng file fork từ 
 - `check-custom-features.mjs`: PASS 57 / WARN 0 / FAIL 0
 - `inject.mjs --base master`: 50 hook entry, 60 overlay file (58 added + 2 overwrite base), 0 anchor trượt
 - Full vitest với overlay inject: 54 fail = đúng 54 fail của master sạch (0 regression)
+
+### 2026-12-23 — Fix `Uncaught ReferenceError: combo is not defined` (trang /dashboard/combos)
+
+- Nguyên nhân: hook `diepxuan/hooks/ui.mjs` có một edit port mù từ `main` cũ (v0.5.40): chèn đoạn đọc `combo.modelContexts` sau `<CapacityBadges caps={getCaps?.(model)} />`. Ở v0.5.40 block này nằm trong `ComboCard` (có biến `combo`), còn ở master v0.6.3 anchor đó khớp vào `CapacityAdapterCap` (component con chỉ có `entry`, `models`, `getCaps`) → `combo` không tồn tại → browser crash khi mở trang combos.
+- Sửa: xoá edit sai khỏi `ui.mjs`; badge ctx đã được giữ ở `ComboCard` (edit riêng, dùng `combo.modelContexts`). Restart `9router-dev` → 0 `[browser] ReferenceError`.
+- Lưu ý khi port: anchor `<span className="truncate">{model}</span>` + `CapacityBadges` xuất hiện ở **2 nơi** trong base mới (ComboCard dùng multiline `caps={`, CapacityAdapterCap dùng inline `caps={getCaps?.(model)}`) — chỉ được sửa chỗ thuộc `ComboCard`.
