@@ -12,8 +12,10 @@ const openaiEntries = registry.filter((entry) => entry.id === "openai");
 const active = openaiEntries.at(-1);
 const ids = new Set(active.models.map((model) => model.id));
 
-test("OpenAI fork registry is wired last", () => {
-  assert.equal(openaiEntries.length, 2);
+test("OpenAI fork registry overrides the upstream entry in place (id stays unique)", () => {
+  const all = registry.map((entry) => entry.id);
+  assert.equal(new Set(all).size, all.length, "registry ids must be unique");
+  assert.equal(openaiEntries.length, 1);
   assert.match(active.models.find((model) => model.id === "gpt-5.6-sol")?.name || "", /GPT-5\.6 Sol/);
 });
 

@@ -433,3 +433,30 @@ Một dòng neo ở `translator/index.js` không với tới được: registry 
 - `tests/unit/passthroughModelOverride.test.js`: cập nhật chữ ký `createPassthroughStreamWithLogger` master v0.6.3 (`…, apiKey, toolNameMap, onTerminal, responseModel`).
 - `tests/translator/__snapshots__/golden-url-header.test.js.snap` vào overlay (registry fork thêm provider → snapshot master không còn khớp).
 - Kết quả full vitest với overlay inject: **54 fail = đúng 54 fail của master sạch** (0 regression). Trước khi sửa: 78 fail (24 mới).
+
+---
+
+## 2026-12-23 — Rà soát lại đủ custom từ `main` cũ (v0.5.40) và sửa 5 lỗi
+
+Ngữ cảnh: sau khi overlay đã lên `main`, rà lại từng file fork từ `main` cũ (`cdec64f2`, nền upstream `79918c78` v0.5.40) so với overlay hiện tại để chắc không sót gì.
+
+### Thiếu sót đã khôi phục
+| Thiếu | Xử lý |
+|---|---|
+| `public/providers/tokenrouter.png` (icon tím `#8B5CF6`, 128×128, do fork commit `4bac2eac` thêm) bị bỏ khỏi overlay vì tưởng trùng blob với master (thực tế khác hẳn: master là icon xanh), **và** bị restore xoá mất | Trả vào `diepxuan/overlay/public/providers/tokenrouter.png`; overlay `tokenrouter.js` pin `display.color: "#8B5CF6"` + `hasFree: true` + alias `trk` để khớp icon |
+| `public/providers/agnes.png` | Bỏ lại vì nội dung trùng khít icon master (`sha256` khác nhưng ảnh visual giống nhau) — không cần overlay |
+| tokenrouter `hasFree: true` + alias `trk` | Khôi phục trong `open-sse/diepxuan/registry/tokenrouter.js` (spread base) |
+| `apply_patch` fallback khi metadata mất trên non-stream: `nonStreamingHandler.js`, `sseToJsonHandler.js` | Thêm hook: `customToolNames?.has(name) || isCustomTool({ name })` |
+| `.gitignore` fork (memory/, .openclaw/, scripts/sync.sh) | Thêm hook anchor `.scratch/` |
+
+### Lỗi thật đã sửa
+1. **`inject.mjs` restore xoá file base bị overlay ghi đè** (`public/providers/*.png`, `tests/translator/__snapshots__/*.snap`): overlay file trùng đường dẫn base được tính vào `added` → restore `rm` mất file base. Sửa: overlay file nào đã tồn tại trên base thì backup nội dung + đưa vào `touched` (restore ghi lại bản base), chỉ còn file mới vào `added`.
+2. **`dev.mjs` dùng `spawnSync`** → systemd `SIGTERM` không restore được overlay. Sửa: `spawn` + bắt `SIGINT/SIGTERM/SIGHUP` + `process.on("exit")` restore.
+3. **`dev.sh` bị thay bằng wrapper 22 dòng**, mất bản gốc 248 dòng (systemd `9router-dev`, `/etc/hosts`, stop/start prod service, logs/status). Khôi phục bản gốc, chỉ đổi `ExecStart` sang `diepxuan/scripts/dev.mjs`.
+4. **Fork registry tests `.mjs`** còn assert `entries.length === 2` (kiểu append cũ) → cập nhật sang mô hình repoint (id unique, 1 entry mỗi provider).
+5. Test `.mjs` (.test.mjs) — giữ nguyên, chạy bằng `node --test`.
+
+### Trạng thái kiểm chứng
+- `check-custom-features.mjs`: PASS 57 / WARN 0 / FAIL 0
+- `inject.mjs --base master`: 50 hook entry, 60 overlay file (58 added + 2 overwrite base), 0 anchor trượt
+- Full vitest với overlay inject: 54 fail = đúng 54 fail của master sạch (0 regression)

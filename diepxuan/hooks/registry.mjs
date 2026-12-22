@@ -56,6 +56,11 @@ export default [
         insert: 'import p75 from "../../diepxuan/registry/qoder.js";\n',
       },
       {
+        find: 'import p116 from "./tokenrouter.js";\n',
+        mode: "replace",
+        insert: 'import p116 from "../../diepxuan/registry/tokenrouter.js";\n',
+      },
+      {
         find: 'import p129 from "./agnes.js";\n',
         mode: "replace",
         insert: 'import p129 from "../../diepxuan/registry/agnes.js";\n',
@@ -219,6 +224,26 @@ export default [
         find: "  return { statusCode: response.status, message: finalMessage };",
         mode: "replace",
         insert: "  return { statusCode: response.status, message: finalMessage, body: bodyText || undefined, errorBody: parsedJson || undefined };",
+      },
+    ],
+  },
+
+  // ── .gitignore: fork local-only paths (agent memory, sync script) ──────
+  {
+    file: ".gitignore",
+    edits: [
+      {
+        find: ".scratch/\n",
+        mode: "replace",
+        insert: [
+          ".scratch/",
+          "",
+          "# DiepXuan fork local-only working state (ported from fork main)",
+          "memory/",
+          ".openclaw/",
+          "scripts/sync.sh",
+          "",
+        ].join("\n"),
       },
     ],
   },

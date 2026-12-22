@@ -102,6 +102,40 @@ export default [
     ],
   },
 
+  // Standalone non-streaming Response conversion: master keys custom tools off
+  // translator metadata (`customToolNames`). Fork also recognises apply_patch
+  // directly so a Codex custom call round-trips when metadata was lost.
+  {
+    file: "open-sse/handlers/chatCore/nonStreamingHandler.js",
+    edits: [
+      {
+        find: 'import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";\n',
+        mode: "after",
+        insert: 'import { isCustomTool } from "../../diepxuan/codex/customToolBridge.js";\n',
+      },
+      {
+        find: "    const custom = customToolNames?.has(fn.name);\n",
+        mode: "replace",
+        insert: "    const custom = customToolNames?.has(fn.name) || isCustomTool({ name: fn.name });\n",
+      },
+    ],
+  },
+  {
+    file: "open-sse/handlers/chatCore/sseToJsonHandler.js",
+    edits: [
+      {
+        find: 'import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";\n',
+        mode: "after",
+        insert: 'import { isCustomTool } from "../../diepxuan/codex/customToolBridge.js";\n',
+      },
+      {
+        find: "    const custom = customToolNames?.has(fn.name);\n",
+        mode: "replace",
+        insert: "    const custom = customToolNames?.has(fn.name) || isCustomTool({ name: fn.name });\n",
+      },
+    ],
+  },
+
   // Response side: master keys custom tools off state.customToolNames. Fork also
   // recognises apply_patch directly so a Codex custom call round-trips even when
   // the declaration metadata was lost (e.g. state built from initState alone).
