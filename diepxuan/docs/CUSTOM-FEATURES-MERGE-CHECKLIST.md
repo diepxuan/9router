@@ -394,3 +394,42 @@ Một dòng neo ở `translator/index.js` không thể với tới: danh sách p
 - Nhánh DRAFT; không push trực tiếp `main`, không force-push; việc thay `main` bằng nhánh này cần Sếp duyệt rõ (reset/force).
 - Migration `002-drop-rate-limit-tables.js` idempotent (`DROP TABLE IF EXISTS`); nên verify trên `DATA_DIR` staging trước khi deploy. Build dùng chung `~/.9router` (chủ yếu đọc).
 - Khóa NVIDIA API đã bị lộ trong output phiên làm việc trước (truy vấn SQLite/terminal). Không có khóa nào trong file commit (đã quét `nvapi-`/`sk-`/`Bearer`). Đề nghị revoke và cấp lại khóa tại NVIDIA build; khóa cũ đang lưu trong DB nên được rotate.
+
+---
+
+## 2026-12-22 — Kiến trúc overlay build-time (thay cho 1 điểm neo)
+
+**Nhánh:** `task/master-based-inject`. Toàn bộ custom của fork gom vào `diepxuan/`, base source y như `master` v0.6.3 (`44e0aa4f`).
+
+### Cách hoạt động
+- `diepxuan/overlay/**` — file fork-owned, copy đè lên bản `master` khi build (đường dẫn tương đối giữ nguyên layout gốc: `overlay/open-sse/diepxuan/X` → `open-sse/diepxuan/X`, `overlay/src/...` → `src/...`, `overlay/tests/...` → `tests/...`).
+- `diepxuan/hooks/*.mjs` — bảng anchor fail-loud: mỗi entry gồm `file` + `edits[{find, insert, mode}]`. Mỗi `find` phải khớp ĐÚNG 1 lần trong bản base; trượt → abort, không build. Đây là chỗ duy nhất thay đổi file base upstream, và chỉ trong bản copy dùng để build.
+- `diepxuan/scripts/inject.mjs` — `git archive <base>` ra thư mục tạm (hoặc `--inplace`), copy overlay, áp hook, symlink `node_modules`, có thể `--build`/`--out`.
+- `diepxuan/scripts/build.mjs` — entry point: mặc định build isolated; `--inplace` inject → `npm run build` → restore nguyên trạng repo (backup nội dung file đã sửa trước khi ghi, xoá đúng file overlay đã thêm).
+- `diepxuan/scripts/dev.mjs` — `node diepxuan/scripts/dev.mjs --port 3000` (inject, chạy `npm run dev`, restore khi thoát).
+- `diepxuan/scripts/check-custom-features.mjs` — cổng kiểm tra: (1) không file base nào khác `master`, (2) overlay ↔ manifest khớp, (3) mọi anchor khớp đúng 1 lần với `git show master:<file>` (không đọc working tree), (4) syntax + conflict markers.
+- `diepxuan/manifest.json` schema v2 — danh sách feature + `overlayFiles`; `unclaimedOverlayFiles` phải rỗng.
+
+### Vì sao không dùng 1 điểm neo
+Một dòng neo ở `translator/index.js` không với tới được: registry provider tĩnh (auto-generated 151 import), executor selection, các hook inline trong chatCore/combo/search/fetch/models API, và React UI slot. Overlay build-time cho phép toàn bộ các điểm đó mà source `master` vẫn sạch — `git merge master` không phải xử lý injection.
+
+### Kết quả kiểm chứng (chạy thật trên máy)
+- `node diepxuan/scripts/check-custom-features.mjs`: PASS 54 / WARN 0 / FAIL 0 (146 anchor, 58 file overlay).
+- `node diepxuan/scripts/inject.mjs --base master`: 47 file base được áp hook, 0 anchor trượt.
+- `node diepxuan/scripts/build.mjs --base master --workdir /tmp/dpx-build --build`: Next.js 16.5.3 build **PASS** (`Compiled successfully`, 153 trang tĩnh, standalone có route `/api/models/context-lengths` và `/api/diepxuan/console-log/live/stream`).
+- `node diepxuan/scripts/build.mjs --inplace`: build PASS rồi restore — `git status` y hệt trước khi build.
+- Test fork sau khi inject: `codex-custom-tools-bridge` 6/6, `responseModelOverride` 27/27, `passthroughModelOverride` 10/10, `diepxuan-default-combo` 6/6, `diepxuan-feature-flags` 7/7, `combos-remove-models` 4/4; các test `node --test` (combo-immediate-fallback, context-length-priority, console-log-tracker, gemini/openai fork registry, paramSupportHooks, stripCodexModelMarkers) đều PASS.
+
+### Lưu ý cho upstream rebase
+- Khi `master` đổi file base mà hook bám vào: `check-custom-features.mjs` FAIL ngay tại anchor, không silence.
+- Khi `master` thêm file trùng đường dẫn với overlay: copy đè (overlay thắng); nếu master thay đổi nội dung cần giữ, xem lại file overlay tương ứng.
+- `tests/translator/__snapshots__/golden-url-header.test.js.snap` trong overlay ghi đè snapshot master (do registry fork thêm provider).
+- `.editorconfig` nằm trong overlay (master không có).
+
+### Sửa sau khi chạy full test (2026-12-22)
+- Registry: 9 provider upstream v0.6.3 đã có (gemini, groq, kilocode, minimax, minimax-cn, nvidia, openai, qoder, agnes) → hook **repoint import tại chỗ** (giữ vị trí + id duy nhất), overlay module spread base rồi thêm delta của fork; chỉ append 3 provider upstream chưa có (zenmux, aihubmix, llmgateway). Bỏ overlay tokenrouter (master đã mới hơn, trùng dữ liệu). Trước đó append 13 entry gây 154≠164 id trùng và ghi đè catalog mới của master.
+- `src/diepxuan/lib/defaultCombo.js`: `ensureDefaultCombo()` + `canResolveModel()` **fail-open** khi `localDb` bị mock/thiếu (test mock `@/lib/localDb` không có `getComboByName`/`createCombo`).
+- `tests/unit/diepxuan-default-combo.test.mjs` → `.test.js` (vitest config chỉ gom `*.test.js`).
+- `tests/unit/passthroughModelOverride.test.js`: cập nhật chữ ký `createPassthroughStreamWithLogger` master v0.6.3 (`…, apiKey, toolNameMap, onTerminal, responseModel`).
+- `tests/translator/__snapshots__/golden-url-header.test.js.snap` vào overlay (registry fork thêm provider → snapshot master không còn khớp).
+- Kết quả full vitest với overlay inject: **54 fail = đúng 54 fail của master sạch** (0 regression). Trước khi sửa: 78 fail (24 mới).

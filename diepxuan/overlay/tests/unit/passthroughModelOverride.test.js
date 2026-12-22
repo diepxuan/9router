@@ -115,7 +115,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
       "nvidia",  null,
       "minimaxai/minimax-m3", "test-1",
       { messages: [{ role: "user", content: "hello" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [
@@ -143,7 +143,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-2",
       { messages: [{ role: "user", content: "think" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [
@@ -166,7 +166,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-3",
       { messages: [{ role: "user", content: "finish" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [
@@ -186,7 +186,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-4",
       { messages: [{ role: "user", content: "hi" }] },
-      null, null, null  // responseModel = null
+      null, null, null, null, null  // responseModel = null (toolNameMap, onTerminal also null)
     );
 
     const text = await runPassthrough(transform, [
@@ -203,7 +203,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "nvidia/llama-3.1-8b", "test-5",
       { messages: [{ role: "user", content: "bulk" }] },
-      null, null, "claude-opus-4-6"
+      null, null, null, null, "claude-opus-4-6"
     );
 
     const bulk =
@@ -222,7 +222,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-6",
       { messages: [{ role: "user", content: "split" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     // SSE event split across two chunks (simulating real TCP chunking)
@@ -245,7 +245,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-7",
       { messages: [{ role: "user", content: "event" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [
@@ -264,7 +264,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-8",
       { messages: [{ role: "user", content: "error" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [
@@ -284,7 +284,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-9",
       { messages: [{ role: "user", content: "flush" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     // Write a chunk that ends without newline — forces buffer to flush path
@@ -306,7 +306,7 @@ describe("createPassthroughStreamWithLogger — model override", () => {
     const transform = createPassthroughStreamWithLogger(
       "nvidia", null, "minimaxai/minimax-m3", "test-10",
       { messages: [{ role: "user", content: "usage" }] },
-      null, null, "gpt-5.5"
+      null, null, null, null, "gpt-5.5"
     );
 
     const text = await runPassthrough(transform, [

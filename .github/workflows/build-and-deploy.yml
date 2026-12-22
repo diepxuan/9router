@@ -27,9 +27,15 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Build Next.js app
-        run: |
-          npm run build
+      - name: Verify fork overlay (fail-loud)
+        run: node diepxuan/scripts/check-custom-features.mjs
+
+      # The fork layer is a build-time overlay: upstream base files are never
+      # edited in git. --inplace injects diepxuan/overlay + diepxuan/hooks into
+      # the checkout, runs `npm run build`, then restores the checkout, so
+      # .next/standalone stays available for the CLI packaging step below.
+      - name: Build Next.js app (overlay)
+        run: node diepxuan/scripts/build.mjs --inplace
 
       - name: Build CLI with custom app
         working-directory: cli

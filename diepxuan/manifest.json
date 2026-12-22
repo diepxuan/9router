@@ -1,0 +1,254 @@
+{
+  "schemaVersion": 2,
+  "description": "Guardrails for the DiepXuan fork layer built as a build-time overlay on upstream master.",
+  "architecture": {
+    "mode": "build-time-overlay",
+    "baseRef": "master",
+    "overlayDir": "diepxuan/overlay",
+    "hooksDir": "diepxuan/hooks",
+    "injectCommand": "node diepxuan/scripts/inject.mjs",
+    "buildCommand": "node diepxuan/scripts/build.mjs",
+    "checkCommand": "node diepxuan/scripts/check-custom-features.mjs",
+    "invariant": "No git-tracked base file may differ from <baseRef>. Fork changes reach the build only through diepxuan/overlay/** (whole files) and diepxuan/hooks/*.mjs (fail-loud anchors applied to a throwaway copy).",
+    "hookMechanism": "Each hook entry names a base file and a list of {find, insert, mode}. Every 'find' anchor must occur exactly once in the base-ref copy; a miss aborts inject.mjs before any build starts."
+  },
+  "features": [
+    {
+      "id": "ui-dashboard",
+      "description": "UI/Dashboard: Enhanced Console Log, CLI tools current-origin, Codex subagent, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
+      "overlayFiles": [
+        "src/app/api/diepxuan/console-log/live/route.js",
+        "src/app/api/diepxuan/console-log/live/stream/route.js",
+        "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
+        "src/diepxuan/app/dashboard/cli-tools/codex.js",
+        "src/diepxuan/app/dashboard/console-log/EnhancedConsoleLog.jsx",
+        "src/diepxuan/app/dashboard/console-log/LiveConsoleHeader.jsx",
+        "src/diepxuan/app/dashboard/console-log/LiveFallbackChain.jsx",
+        "src/diepxuan/app/dashboard/console-log/index.js",
+        "src/diepxuan/lib/consoleLogLiveTracker.js",
+        "tests/unit/diepxuan-console-log-tracker.test.mjs"
+      ],
+      "documentedFiles": [
+        "next.config.mjs",
+        "src/app/(dashboard)/dashboard/cli-tools/[toolId]/ToolDetailClient.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/CodexToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/DeepSeekTuiToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/DefaultToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/GrokBuildToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/HermesToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/JcodeToolCard.js",
+        "src/app/(dashboard)/dashboard/cli-tools/components/OpenClawToolCard.js",
+        "src/app/(dashboard)/dashboard/console-log/page.js",
+        "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
+        "src/app/api/cli-tools/codex-settings/route.js",
+        "src/app/api/translator/console-logs/stream/route.js",
+        "src/lib/consoleLogBuffer.js",
+        "src/shared/components/Header.js"
+      ]
+    },
+    {
+      "id": "web-tool-combo-fallback",
+      "description": "Web search/fetch combo fallback khi không có provider input.",
+      "overlayFiles": [
+        "src/diepxuan/sse/webComboFallback.js"
+      ],
+      "documentedFiles": [
+        "src/sse/handlers/fetch.js",
+        "src/sse/handlers/search.js"
+      ]
+    },
+    {
+      "id": "infrastructure",
+      "description": "Infrastructure: shared DB singleton, feature flag, debug log theo service, dev.sh, next.config, CI/CD, governance files, CLI package.",
+      "overlayFiles": [
+        ".editorconfig",
+        "open-sse/diepxuan/comboHooks.js",
+        "src/diepxuan/shared/config/flags.js",
+        "src/diepxuan/sse/webComboFallback.js",
+        "src/lib/db/migrations/002-drop-rate-limit-tables.js",
+        "tests/unit/diepxuan-feature-flags.test.js"
+      ],
+      "documentedFiles": [
+        ".github/workflows/build-and-deploy.yml",
+        ".npmignore",
+        "Dockerfile",
+        "captain-definition",
+        "cli/cli.js",
+        "cli/hooks/postinstall.js",
+        "cli/package.json",
+        "diepxuan/docs/CUSTOM-FEATURES-MERGE-CHECKLIST.md",
+        "diepxuan/governance/AGENTS.md",
+        "diepxuan/governance/AGENT_WORKSPACE.md",
+        "diepxuan/governance/BOOTSTRAP.md",
+        "diepxuan/governance/HEARTBEAT.md",
+        "diepxuan/governance/IDENTITY.md",
+        "diepxuan/governance/SOUL.md",
+        "diepxuan/governance/TOOLS.md",
+        "diepxuan/governance/USER.md",
+        "diepxuan/scripts/dev.sh",
+        "next.config.mjs",
+        "scripts/sync.sh"
+      ]
+    },
+    {
+      "id": "context-length-system",
+      "description": "Context length: cache/API/error parser, /v1/models + /api/models/context-lengths enrichment, combo ctx skip, UI ctx badges, source priority api > static > error.",
+      "overlayFiles": [
+        "open-sse/diepxuan/comboHooks.js",
+        "open-sse/diepxuan/contextLength/cache.js",
+        "open-sse/diepxuan/contextLength/errorParser.js",
+        "open-sse/diepxuan/contextLength/index.js",
+        "open-sse/diepxuan/contextLength/modelsApi.js",
+        "src/app/api/models/context-lengths/route.js",
+        "tests/unit/context-length-priority.test.mjs"
+      ],
+      "documentedFiles": [
+        "open-sse/services/accountFallback.js",
+        "src/app/(dashboard)/dashboard/combos/page.js",
+        "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
+        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
+        "src/app/(dashboard)/dashboard/providers/[id]/page.js",
+        "src/app/api/combos/[id]/route.js",
+        "src/app/api/combos/route.js",
+        "src/app/api/v1/models/route.js"
+      ]
+    },
+    {
+      "id": "fork-transformers-executors",
+      "description": "Fork transformers & executors: cleanToolIds, stripBuiltinTools (config-driven), stripGroqIncompatible, paramSupportHooks, mimo-free 441, error observability.",
+      "overlayFiles": [
+        "open-sse/diepxuan/registry/minimax-cn.js",
+        "open-sse/diepxuan/registry/minimax.js",
+        "open-sse/diepxuan/transformers/stripBuiltinTools.js",
+        "open-sse/diepxuan/transformers/stripCodexModelMarkers.js",
+        "tests/unit/paramSupportHooks.test.mjs",
+        "tests/unit/stripCodexModelMarkers.test.mjs"
+      ],
+      "documentedFiles": [
+        "open-sse/executors/index.js",
+        "open-sse/handlers/chatCore.js",
+        "open-sse/translator/index.js",
+        "open-sse/utils/error.js"
+      ]
+    },
+    {
+      "id": "combo-response-model-override",
+      "description": "Combo response model override chống leak internal model name cho Codex CLI.",
+      "overlayFiles": [
+        "open-sse/diepxuan/transformers/responseModelOverride.js",
+        "tests/unit/passthroughModelOverride.test.js",
+        "tests/unit/responseModelOverride.test.js"
+      ],
+      "documentedFiles": [
+        "open-sse/handlers/chatCore.js",
+        "open-sse/utils/stream.js"
+      ]
+    },
+    {
+      "id": "provider-registry-expansion",
+      "description": "Provider registry & capabilities: AIHubMix, TokenRouter, ZenMux, Agnes, Groq, Qoder, NVIDIA free catalog, OpenAI chat registry, LLMGateway, Kilo Code, MiniMax strip config. Gemini free tier override.",
+      "overlayFiles": [
+        "open-sse/diepxuan/registry/agnes.js",
+        "open-sse/diepxuan/registry/aihubmix.js",
+        "open-sse/diepxuan/registry/gemini.js",
+        "open-sse/diepxuan/registry/groq.js",
+        "open-sse/diepxuan/registry/kilocode.js",
+        "open-sse/diepxuan/registry/llmgateway.js",
+        "open-sse/diepxuan/registry/minimax-cn.js",
+        "open-sse/diepxuan/registry/minimax.js",
+        "open-sse/diepxuan/registry/nvidia.js",
+        "open-sse/diepxuan/registry/openai.js",
+        "open-sse/diepxuan/registry/qoder.js",
+        "open-sse/diepxuan/registry/zenmux.js",
+        "src/diepxuan/app/dashboard/providers/ModelFreeBadge.jsx",
+        "tests/translator/__snapshots__/golden-url-header.test.js.snap",
+        "tests/unit/gemini-fork-registry.test.mjs",
+        "tests/unit/openai-fork-registry.test.mjs"
+      ],
+      "documentedFiles": [
+        "open-sse/handlers/imageProviders/index.js",
+        "open-sse/providers/capabilities.js",
+        "open-sse/providers/registry/index.js",
+        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
+        "src/app/api/providers/[id]/test/testUtils.js"
+      ]
+    },
+    {
+      "id": "fork-layer-integrity",
+      "description": "fork-layer-integrity",
+      "overlayFiles": [
+        "open-sse/diepxuan/db/sharedDb.js",
+        "open-sse/diepxuan/executors/default.js",
+        "open-sse/diepxuan/executors/groq.js",
+        "open-sse/diepxuan/nvidia/cleanToolIds.js",
+        "open-sse/diepxuan/registry/agnes.js",
+        "open-sse/diepxuan/registry/aihubmix.js",
+        "open-sse/diepxuan/registry/groq.js",
+        "open-sse/diepxuan/registry/kilocode.js",
+        "open-sse/diepxuan/registry/llmgateway.js",
+        "open-sse/diepxuan/registry/minimax-cn.js",
+        "open-sse/diepxuan/registry/minimax.js",
+        "open-sse/diepxuan/registry/nvidia.js",
+        "open-sse/diepxuan/registry/openai.js",
+        "open-sse/diepxuan/registry/qoder.js",
+        "open-sse/diepxuan/registry/zenmux.js",
+        "open-sse/diepxuan/transformers/stripGroqIncompatible.js",
+        "open-sse/diepxuan/translator/paramSupportHooks.js",
+        "src/app/api/models/context-lengths/route.js",
+        "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
+        "src/diepxuan/app/dashboard/console-log/EnhancedConsoleLog.jsx",
+        "src/diepxuan/shared/config/flags.js",
+        "src/diepxuan/sse/webComboFallback.js"
+      ],
+      "documentedFiles": [
+        "open-sse/handlers/chatCore/nonStreamingHandler.js",
+        "open-sse/handlers/chatCore/streamingHandler.js",
+        "open-sse/handlers/imageProviders/index.js",
+        "open-sse/providers/capabilities.js",
+        "open-sse/providers/registry/index.js",
+        "public/providers/agnes.png",
+        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
+        "src/app/api/providers/[id]/test/testUtils.js"
+      ]
+    },
+    {
+      "id": "default-combo",
+      "description": "Default LLM combo: auto-ensure `default` with [\"llmfree\"], pinned first in combo lists, delete/rename protected, unresolvable chat models fall back to it.",
+      "overlayFiles": [
+        "open-sse/diepxuan/comboFailTracker.js",
+        "src/diepxuan/lib/defaultCombo.js",
+        "tests/unit/combo-immediate-fallback-node.test.mjs",
+        "tests/unit/combos-remove-models.test.js",
+        "tests/unit/diepxuan-default-combo.test.js"
+      ],
+      "documentedFiles": [
+        "src/app/(dashboard)/dashboard/combos/page.js",
+        "src/app/api/combos/[id]/route.js",
+        "src/app/api/combos/route.js",
+        "src/app/api/v1/models/route.js",
+        "src/sse/handlers/chat.js"
+      ]
+    },
+    {
+      "id": "codex-custom-tools-bridge",
+      "description": "Codex custom/freeform tools (apply_patch) through non-Codex providers: wrap as Chat input, restore custom_tool_call.",
+      "overlayFiles": [
+        "open-sse/diepxuan/codex/customToolBridge.js",
+        "tests/unit/codex-custom-tools-bridge.test.js"
+      ],
+      "documentedFiles": [
+        "open-sse/handlers/chatCore.js",
+        "open-sse/handlers/chatCore/nonStreamingHandler.js",
+        "open-sse/handlers/chatCore/sseToJsonHandler.js",
+        "open-sse/handlers/chatCore/streamingHandler.js",
+        "open-sse/translator/index.js",
+        "open-sse/translator/request/openai-responses.js",
+        "open-sse/translator/response/openai-responses.js",
+        "open-sse/utils/stream.js"
+      ]
+    }
+  ],
+  "unclaimedOverlayFiles": [],
+  "note": "Schema 2. Regenerate this file after adding/removing overlay files. The check script validates anchors against the base ref without building."
+}

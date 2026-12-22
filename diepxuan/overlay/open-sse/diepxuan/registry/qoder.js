@@ -49,8 +49,13 @@ const override = {
       text: "Free tier: Lite model (0 credits) — autofalls back when credits exhausted. Slower during peak hours, no multimodal support.",
     },
   },
+  // Keep the upstream catalog (master ships newer ids) and add any fork-only
+  // entries that upstream does not declare yet.
   models: [
-    ...DIEPXUAN_MODELS,
+    ...(baseQoder.models || []),
+    ...DIEPXUAN_MODELS.filter(
+      (model) => !(baseQoder.models || []).some((existing) => existing.id === model.id),
+    ),
   ],
 };
 

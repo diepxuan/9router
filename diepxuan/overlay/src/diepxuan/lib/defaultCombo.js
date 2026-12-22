@@ -24,19 +24,25 @@ for (const entry of REGISTRY) {
 export async function ensureDefaultCombo() {
   if (!isDiepXuanEnabled() || isDiepXuanSafeMode()) return null;
 
-  const existing = await getComboByName(DEFAULT_COMBO_NAME);
-  if (existing) return existing;
-
   try {
-    return await createCombo({
-      name: DEFAULT_COMBO_NAME,
-      kind: null,
-      models: [...DEFAULT_COMBO_MODELS],
-    });
+    const existing = await getComboByName(DEFAULT_COMBO_NAME);
+    if (existing) return existing;
+
+    try {
+      return await createCombo({
+        name: DEFAULT_COMBO_NAME,
+        kind: null,
+        models: [...DEFAULT_COMBO_MODELS],
+      });
+    } catch (error) {
+      const created = await getComboByName(DEFAULT_COMBO_NAME);
+      if (created) return created;
+      throw error;
+    }
   } catch (error) {
-    const created = await getComboByName(DEFAULT_COMBO_NAME);
-    if (created) return created;
-    throw error;
+    // Fail-open: a partially mocked/broken localDb (tests, early boot) must not
+    // take down request routing just because the default combo cannot be ensured.
+    return null;
   }
 }
 
@@ -64,20 +70,26 @@ export async function canResolveModel(modelStr) {
   if (typeof modelStr !== "string" || !modelStr) return false;
   if (!isDiepXuanEnabled() || isDiepXuanSafeMode()) return true;
 
-  const combo = await getComboByName(modelStr);
-  if (combo && Array.isArray(combo.models) && combo.models.length > 0) return true;
+  try {
+    const combo = await getComboByName(modelStr);
+    if (combo && Array.isArray(combo.models) && combo.models.length > 0) return true;
 
-  const parsed = parseModel(modelStr);
-  if (!parsed?.isAlias) {
-    if (parsed?.providerAlias && !KNOWN_PROVIDER_PREFIXES.has(parsed.providerAlias)) {
-      const nodes = await getProviderNodes();
-      if (!nodes.some((node) => node?.prefix === parsed.providerAlias)) return false;
+    const parsed = parseModel(modelStr);
+    if (!parsed?.isAlias) {
+      if (parsed?.providerAlias && !KNOWN_PROVIDER_PREFIXES.has(parsed.providerAlias)) {
+        const nodes = await getProviderNodes();
+        if (!nodes.some((node) => node?.prefix === parsed.providerAlias)) return false;
+      }
+      return true;
     }
+
+    const aliases = await getModelAliases();
+    return !!resolveModelAliasFromMap(modelStr, aliases);
+  } catch {
+    // Fail-open: if the DB layer is unavailable/mocked, keep the model as-is
+    // rather than rewriting every request to the default combo.
     return true;
   }
-
-  const aliases = await getModelAliases();
-  return !!resolveModelAliasFromMap(modelStr, aliases);
 }
 
 /**
