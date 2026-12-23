@@ -3,14 +3,16 @@
   "description": "Guardrails for the DiepXuan fork layer built as a build-time overlay on upstream master.",
   "architecture": {
     "mode": "build-time-overlay",
-    "baseRef": "master",
+    "baseRef": "44e0aa4ffabc1ea8665b12a5de2a5bfb127a9cfd",
     "overlayDir": "diepxuan/overlay",
     "hooksDir": "diepxuan/hooks",
     "injectCommand": "node diepxuan/scripts/inject.mjs",
     "buildCommand": "node diepxuan/scripts/build.mjs",
     "checkCommand": "node diepxuan/scripts/check-custom-features.mjs",
     "invariant": "No git-tracked base file may differ from <baseRef>. Fork changes reach the build only through diepxuan/overlay/** (whole files) and diepxuan/hooks/*.mjs (fail-loud anchors applied to a throwaway copy).",
-    "hookMechanism": "Each hook entry names a base file and a list of {find, insert, mode}. Every 'find' anchor must occur exactly once in the base-ref copy; a miss aborts inject.mjs before any build starts."
+    "hookMechanism": "Each hook entry names a base file and a list of {find, insert, mode}. Every 'find' anchor must occur exactly once in the base-ref copy; a miss aborts inject.mjs before any build starts.",
+    "baseTag": "v0.6.3",
+    "baseRefNote": "Pinned commit of upstream v0.6.3 the overlay was ported onto. Must be an ancestor of main so CI (checkout ref: main, fetch-depth 0) can resolve it; master is a moving upstream ref and may not exist as a local branch in CI."
   },
   "features": [
     {

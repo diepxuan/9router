@@ -21,6 +21,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBaseRef } from "./base-ref.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FORK_ROOT = path.resolve(HERE, "..");            // <repo>/diepxuan
@@ -29,7 +30,7 @@ const OVERLAY_DIR = path.join(FORK_ROOT, "overlay");
 const HOOKS_DIR = path.join(FORK_ROOT, "hooks");
 
 const USAGE = `Usage: node diepxuan/scripts/inject.mjs [options]
-  --base <ref>     Base git ref to inject onto (default: master; isolated mode only)
+  --base <ref>     Base git ref to inject onto (default: manifest baseRef, pinned to v0.6.3)
   --workdir <dir>  Target directory in isolated mode (default: temp dir)
   --inplace        Inject into the repository working tree (caller must restore)
   --build          Run the Next.js production build after injection
@@ -39,7 +40,7 @@ const USAGE = `Usage: node diepxuan/scripts/inject.mjs [options]
 `;
 
 function parseArgs(argv) {
-  const args = { base: "master", workdir: "", build: false, keep: false, out: "", help: false, inplace: false, json: false };
+  const args = { base: null, workdir: "", build: false, keep: false, out: "", help: false, inplace: false, json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--base") args.base = argv[++i];
@@ -52,6 +53,7 @@ function parseArgs(argv) {
     else if (a === "--help" || a === "-h") args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
+  if (!args.base) args.base = resolveBaseRef(argv);
   return args;
 }
 
