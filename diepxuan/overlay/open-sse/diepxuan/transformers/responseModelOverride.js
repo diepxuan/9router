@@ -30,7 +30,6 @@
 
 import { isDiepXuanEnabled } from "../../../src/diepxuan/shared/config/flags.js";
 import { dbg } from "../../utils/debugLog.js";
-import { stripCodexModelMarkers } from "./stripCodexModelMarkers.js";
 
 export function captureOriginalRequestedModel(clientRawRequest, body) {
   if (!isDiepXuanEnabled()) {
@@ -92,8 +91,7 @@ export function wrapResponseBodyWithModelOverride(response, originalModel) {
       const text = decoder.decode(chunk, { stream: true });
       const { result, patched } = overrideModelInSseText(text, originalModel);
       patchCount += patched;
-      // Strip any Codex model delimiter markers that upstream generated.
-      controller.enqueue(encoder.encode(stripCodexModelMarkers(result)));
+      controller.enqueue(encoder.encode(result));
     },
     flush() {
       if (patchCount > 0) {
