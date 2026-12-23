@@ -151,23 +151,50 @@ async function injectInto(target, { skipOverlay = false, backupDir = null } = {}
   const touched = [...overwritten];
   let applied = 0, skipped = 0;
   for (const entry of hooks) {
-    const dest = path.join(target, entry.file);
-    if (!fs.existsSync(dest)) {
-      if (entry.optional) { skipped++; continue; }
-      throw new Error(`[${entry._origin}] base file missing: ${entry.file}`);
-    }
-    let text = fs.readFileSync(dest, "utf8");
-    const before = text;
-    for (const edit of entry.edits) text = applyEdit(text, edit, entry.file);
-    if (text !== before) {
-      if (backupDir && !touched.includes(entry.file)) {
-        fs.mkdirSync(backupDir, { recursive: true });
-        fs.writeFileSync(path.join(backupDir, entry.file.replace(/[\\/]/g, "__")), before);
+    try {
+      const dest = path.join(target, entry.file);
+      if (!fs.existsSync(dest)) {
+        if (entry.optional) { skipped++; continue; }
+        throw new Error(`[${entry._origin}] base file missing: ${entry.file}`);
       }
-      fs.writeFileSync(dest, text);
-      if (!touched.includes(entry.file)) touched.push(entry.file);
+      let text = fs.readFileSync(dest, "utf8");
+      const before = text;
+      for (const edit of entry.edits) text = applyEdit(text, edit, entry.file);
+      if (text !== before) {
+        if (backupDir && !touched.includes(entry.file)) {
+          fs.mkdirSync(backupDir, { recursive: true });
+          fs.writeFileSync(path.join(backupDir, entry.file.replace(/[\\/]/g, "__")), before);
+        }
+        fs.writeFileSync(dest, text);
+        if (!touched.includes(entry.file)) touched.push(entry.file);
+      }
+      applied++;
+    } catch (err) {
+      // In-place injection failed half-way. Leaving the tree half-injected makes
+      // every following dev start fail on the same anchor, so unpick what we did.
+      if (backupDir) {
+        for (const rel of added) {
+          try { fs.rmSync(path.join(target, rel), { force: true }); } catch { /* ignore */ }
+        }
+        for (const rel of touched) {
+          try {
+            const saved = path.join(backupDir, rel.replace(/[\\/]/g, "__"));
+            if (fs.existsSync(saved)) fs.writeFileSync(path.join(target, rel), fs.readFileSync(saved));
+          } catch { /* ignore */ }
+        }
+        const dirs = new Set();
+        for (const rel of added) {
+          let d = path.dirname(rel);
+          while (d && d !== ".") { dirs.add(d); d = path.dirname(d); }
+        }
+        for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
+          const abs = path.join(target, d);
+          try { if (fs.existsSync(abs) && fs.readdirSync(abs).length === 0) fs.rmdirSync(abs); } catch { /* ignore */ }
+        }
+        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      throw err;
     }
-    applied++;
   }
 
   // sanitation: no conflict markers anywhere in JS/JSON/JSX sources
