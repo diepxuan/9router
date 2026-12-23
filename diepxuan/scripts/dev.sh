@@ -6,28 +6,11 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-# Hàm lấy IPv4 hiện tại của VM
-get_vm_ip() {
-    local ip_addr=""
-
-    if command -v ip >/dev/null 2>&1; then
-        ip_addr=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')
-    fi
-
-    if [ -z "${ip_addr}" ]; then
-        ip_addr=$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\./) {print $i; exit}}')
-    fi
-
-    echo "${ip_addr}"
-}
-
 # Cấu hình
-HOST_IP="${HOST_IP:-$(get_vm_ip)}"
 HOSTNAME="9router.diepxuan.corp"
 SERVICE_NAME="9router-dev"
 PROD_SERVICE_NAME="9router"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-HOSTS_MARKER="# ${SERVICE_NAME} managed"
 
 # Fork layer is a build-time overlay: `npm run dev` must run on a tree where
 # diepxuan/overlay + diepxuan/hooks have been injected. dev.mjs does the
@@ -73,30 +56,6 @@ start_prod_service() {
     fi
 }
 
-# Hàm cập nhật /etc/hosts
-update_hosts() {
-    local action=$1  # "add" hoặc "remove"
-
-    if [ -z "${HOST_IP}" ]; then
-        echo -e "${RED}✗ Cannot detect VM IP address${NC}"
-        exit 1
-    fi
-
-    if [ "$action" = "add" ]; then
-        # Chỉ quản lý dòng do 9router-dev tạo, không đụng hostname hệ thống như 127.0.1.1.
-        sed -i "\|${HOSTS_MARKER}|d" /etc/hosts
-        echo "${HOST_IP}  ${HOSTNAME}  ${HOSTS_MARKER}" >> /etc/hosts
-        echo -e "${GREEN}✓ Updated /etc/hosts: ${HOST_IP}  ${HOSTNAME}${NC}"
-        if grep -qE "^127\.[0-9.]+[[:space:]].*[[:space:]]${HOSTNAME}([[:space:]]|$)" /etc/hosts 2>/dev/null; then
-            echo -e "${YELLOW}⚠ ${HOSTNAME} also exists on a 127.x.x.x hosts line; local resolution may prefer loopback.${NC}"
-        fi
-    else
-        # Chỉ comment dòng do 9router-dev tạo, không comment hostname hệ thống.
-        sed -i "s|^\([^#].*${HOSTS_MARKER}\)|# \1|" /etc/hosts
-        echo -e "${GREEN}✓ Commented /etc/hosts entry${NC}"
-    fi
-}
-
 # Hàm quản lý systemd service
 manage_service() {
     local action=$1  # "start" hoặc "stop"
@@ -116,6 +75,11 @@ Environment=NODE_ENV=development
 ExecStart=/usr/bin/env node diepxuan/scripts/dev.mjs --port 3000
 Restart=always
 RestartSec=5
+# Stop dev -> bring prod back, but only for an explicit stop. During a systemctl
+# restart the job type is "restart" (starting prod here would cancel it through
+# Conflicts=), and on a crash restart the job list is empty. No backticks here:
+# this block is an unquoted heredoc and would command-substitute them.
+ExecStopPost=/bin/bash -c 'systemctl list-jobs --no-legend | grep -q "${SERVICE_NAME}.service stop running" && systemctl start "${PROD_SERVICE_NAME}.service" || true'
 
 [Install]
 WantedBy=multi-user.target
@@ -139,9 +103,6 @@ do_start() {
     check_root
 
     echo -e "\n${GREEN}🚀 Starting 9Router development environment...${NC}"
-
-    # Cập nhật hosts
-    update_hosts "add"
 
     # Quan trọng: khi gọi qua dev.sh ta stop prod trước để nhường port 3000.
     # Nếu Sếp (hoặc ai đó) khởi 9router-dev bằng `systemctl start ...` thì
@@ -173,9 +134,6 @@ do_stop() {
 
     echo -e "\n${YELLOW}🛑 Stopping 9Router development environment...${NC}"
 
-    # Cập nhật hosts (comment)
-    update_hosts "remove"
-
     # Quản lý systemd service
     manage_service "stop"
 
@@ -197,19 +155,6 @@ do_logs() {
 do_status() {
     echo -e "\n${YELLOW}📊 9Router Development Status${NC}"
     echo "================================"
-
-    # Kiểm tra hosts
-    if grep -q "^${HOST_IP}.*${HOSTNAME}.*${HOSTS_MARKER}" /etc/hosts 2>/dev/null; then
-        echo -e "${GREEN}✓${NC} Hosts entry: ${HOST_IP}  ${HOSTNAME}"
-    elif grep -q "^#.*${HOST_IP}.*${HOSTNAME}.*${HOSTS_MARKER}" /etc/hosts 2>/dev/null; then
-        echo -e "${YELLOW}⚠${NC} Hosts entry (commented): ${HOST_IP}  ${HOSTNAME}"
-    else
-        echo -e "${RED}✗${NC} No hosts entry"
-    fi
-
-    if grep -qE "^127\.[0-9.]+[[:space:]].*[[:space:]]${HOSTNAME}([[:space:]]|$)" /etc/hosts 2>/dev/null; then
-        echo -e "${YELLOW}⚠${NC} ${HOSTNAME} also exists on a 127.x.x.x hosts line"
-    fi
 
     # Kiểm tra service
     if systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
@@ -245,7 +190,7 @@ case "${1:-start}" in
         echo "Usage: $0 {start|stop|restart|status|logs}"
         echo ""
         echo "Commands:"
-        echo "  start   - Start dev server (systemd + hosts)"
+        echo "  start   - Start dev server (systemd)"
         echo "  stop    - Stop dev server (cleanup)"
         echo "  status  - Check service status"
         echo "  logs    - Follow realtime logs"
