@@ -83,16 +83,6 @@ export default [
     ]
   },
   {
-    "file": "src/app/(dashboard)/dashboard/console-log/page.js",
-    "edits": [
-      {
-        "find": "import ConsoleLogClient from \"./ConsoleLogClient\";\n\n// Force dynamic so Next.js standalone build includes the server-side JS file\nexport const dynamic = \"force-dynamic\";\n\nexport default function ConsoleLogPage() {\n  return <ConsoleLogClient />;\n}",
-        "mode": "replace",
-        "insert": "import ConsoleLogClient from \"./ConsoleLogClient\";\nimport { EnhancedConsoleLog } from \"@/diepxuan/app/dashboard/console-log\";\n\n// Force dynamic so Next.js standalone build includes the server-side JS file\nexport const dynamic = \"force-dynamic\";\n\nexport default function ConsoleLogPage() {\n  return <EnhancedConsoleLog />;\n}"
-      }
-    ]
-  },
-  {
     "file": "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
     "edits": [
       {
@@ -234,41 +224,6 @@ export default [
         "find": "      Object.prototype.hasOwnProperty.call(body, \"comboStrategies\")\n    ) {\n      resetComboRotation();\n    }\n\n    if (",
         "mode": "replace",
         "insert": "      Object.prototype.hasOwnProperty.call(body, \"comboStrategies\")\n    ) {\n      resetComboRotation();\n      resetComboFailTracker();\n    }\n\n    if ("
-      }
-    ]
-  },
-  {
-    "file": "src/app/api/translator/console-logs/stream/route.js",
-    "edits": [
-      {
-        "find": "import { getConsoleLogs, getConsoleEmitter, initConsoleLogCapture } from \"@/lib/consoleLogBuffer\";\n\nexport const dynamic = \"force-dynamic\";\n",
-        "mode": "replace",
-        "insert": "import { getConsoleLogs, getConsoleEmitter, initConsoleLogCapture } from \"@/lib/consoleLogBuffer\";\n// diepxuan: track SSE client connections for dashboard Console Log live counter (PR #72).\nimport { registerClient, unregisterClient } from \"@/diepxuan/lib/consoleLogLiveTracker.js\";\n\nexport const dynamic = \"force-dynamic\";\n"
-      },
-      {
-        "find": "export async function GET(request) {\n  const encoder = new TextEncoder();\n  const emitter = getConsoleEmitter();\n  const state = { closed: false, send: null, sendLines: null, sendClear: null, keepalive: null };\n\n  // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.\n  const cleanup = () => {\n    if (state.closed) return;\n    state.closed = true;\n    if (state.send) emitter.off(\"line\", state.send);\n    if (state.sendLines) emitter.off(\"lines\", state.sendLines);\n    if (state.sendClear) emitter.off(\"clear\", state.sendClear);",
-        "mode": "replace",
-        "insert": "export async function GET(request) {\n  const encoder = new TextEncoder();\n  const emitter = getConsoleEmitter();\n  const state = { closed: false, send: null, sendLines: null, sendClear: null, keepalive: null, clientId: null };\n\n  // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.\n  const cleanup = () => {\n    if (state.closed) return;\n    state.closed = true;\n    // diepxuan: drop this client from the live counter (PR #72).\n    if (state.clientId) { unregisterClient(state.clientId); state.clientId = null; }\n    if (state.send) emitter.off(\"line\", state.send);\n    if (state.sendLines) emitter.off(\"lines\", state.sendLines);\n    if (state.sendClear) emitter.off(\"clear\", state.sendClear);"
-      },
-      {
-        "find": "\n  const stream = new ReadableStream({\n    start(controller) {\n      // Send all buffered logs immediately on connect\n      const buffered = getConsoleLogs();\n      if (buffered.length > 0) {",
-        "mode": "replace",
-        "insert": "\n  const stream = new ReadableStream({\n    start(controller) {\n      // diepxuan: register this SSE client for the live counter (PR #72).\n      state.clientId = registerClient();\n      // Send all buffered logs immediately on connect\n      const buffered = getConsoleLogs();\n      if (buffered.length > 0) {"
-      }
-    ]
-  },
-  {
-    "file": "src/lib/consoleLogBuffer.js",
-    "edits": [
-      {
-        "find": "import { EventEmitter } from \"events\";\nimport { CONSOLE_LOG_CONFIG } from \"@/shared/constants/config.js\";\n\nconst consoleLevels = [\"log\", \"info\", \"warn\", \"error\", \"debug\"];\n",
-        "mode": "replace",
-        "insert": "import { EventEmitter } from \"events\";\nimport { CONSOLE_LOG_CONFIG } from \"@/shared/constants/config.js\";\n// diepxuan: live activity tracker for the dashboard Console Log (PR #72).\n// Minimal hook — tracker is a no-op if DiepXuan layer is disabled.\nimport { parseLineForLive } from \"../diepxuan/lib/consoleLogLiveTracker.js\";\n\nconst consoleLevels = [\"log\", \"info\", \"warn\", \"error\", \"debug\"];\n"
-      },
-      {
-        "find": "    state.logs = state.logs.slice(-maxLines);\n  }\n  state.pendingLines.push(line);\n  if (state.pendingLines.length >= MAX_BATCH_LINES) {\n    if (state.flushTimer) {\n      clearTimeout(state.flushTimer);",
-        "mode": "replace",
-        "insert": "    state.logs = state.logs.slice(-maxLines);\n  }\n  state.pendingLines.push(line);\n  // diepxuan: feed live tracker for dashboard Console Log \"nhìn vào là biết\" view.\n  try { parseLineForLive(line); } catch (_) { /* tracker must never break logging */ }\n  if (state.pendingLines.length >= MAX_BATCH_LINES) {\n    if (state.flushTimer) {\n      clearTimeout(state.flushTimer);"
       }
     ]
   },

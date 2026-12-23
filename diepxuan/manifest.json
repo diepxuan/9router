@@ -17,11 +17,10 @@
   "features": [
     {
       "id": "ui-dashboard",
-      "description": "UI/Dashboard: Enhanced Console Log, CLI tools current-origin, Codex subagent, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
+      "description": "UI/Dashboard: CLI tools current-origin, Codex subagent, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
       "overlayFiles": [
         "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
-        "src/diepxuan/app/dashboard/cli-tools/codex.js",
-        "src/diepxuan/lib/consoleLogLiveTracker.js"
+        "src/diepxuan/app/dashboard/cli-tools/codex.js"
       ],
       "documentedFiles": [
         "next.config.mjs",
@@ -34,11 +33,8 @@
         "src/app/(dashboard)/dashboard/cli-tools/components/HermesToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/JcodeToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/OpenClawToolCard.js",
-        "src/app/(dashboard)/dashboard/console-log/page.js",
         "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
         "src/app/api/cli-tools/codex-settings/route.js",
-        "src/app/api/translator/console-logs/stream/route.js",
-        "src/lib/consoleLogBuffer.js",
         "src/shared/components/Header.js"
       ]
     },

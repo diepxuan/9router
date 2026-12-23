@@ -466,3 +466,14 @@ Ngữ cảnh: sau khi overlay đã lên `main`, rà lại từng file fork từ 
 - Nguyên nhân: hook `diepxuan/hooks/ui.mjs` có một edit port mù từ `main` cũ (v0.5.40): chèn đoạn đọc `combo.modelContexts` sau `<CapacityBadges caps={getCaps?.(model)} />`. Ở v0.5.40 block này nằm trong `ComboCard` (có biến `combo`), còn ở master v0.6.3 anchor đó khớp vào `CapacityAdapterCap` (component con chỉ có `entry`, `models`, `getCaps`) → `combo` không tồn tại → browser crash khi mở trang combos.
 - Sửa: xoá edit sai khỏi `ui.mjs`; badge ctx đã được giữ ở `ComboCard` (edit riêng, dùng `combo.modelContexts`). Restart `9router-dev` → 0 `[browser] ReferenceError`.
 - Lưu ý khi port: anchor `<span className="truncate">{model}</span>` + `CapacityBadges` xuất hiện ở **2 nơi** trong base mới (ComboCard dùng multiline `caps={`, CapacityAdapterCap dùng inline `caps={getCaps?.(model)}`) — chỉ được sửa chỗ thuộc `ComboCard`.
+
+### 2026-12-23 — Hoàn tất xoá custom console-log (PR #85 còn sót) + CI #85 fail
+
+PR #85 xoá 6 file UI/route console-log nhưng sót 5 chỗ, làm CI run `51251216105` fail ở bước "Verify fork overlay":
+- Hook `auto-clean.mjs` còn trỏ tới `EnhancedConsoleLog` (đã bị xoá) → build sẽ vỡ nếu không xử lý; còn splice `consoleLogLiveTracker` vào `api/translator/console-logs/stream/route.js` và `src/lib/consoleLogBuffer.js`.
+- Sót overlay `src/diepxuan/lib/consoleLogLiveTracker.js` + `tests/unit/diepxuan-console-log-tracker.test.mjs` (test không còn được manifest claim → FAIL `overlay files not claimed by manifest`).
+- Manifest còn `overlayFiles`/`documentedFiles` + mô tả feature nhắc "Enhanced Console Log".
+
+Đã xoá: 2 file overlay sót, 3 hook entry (`dashboard/console-log/page.js`, `api/translator/console-logs/stream/route.js`, `src/lib/consoleLogBuffer.js`), và các entry `documentedFiles` liên quan. Nền upstream vẫn dùng `ConsoleLogClient` (không sửa base).
+
+Kiểm chứng: `check-custom-features.mjs` PASS 54 / WARN 0 / FAIL 0; `inject.mjs` isolated: 47 hook entries applied, 50 overlay files, 0 anchor miss; grep toàn `diepxuan/` không còn `console-log|consoleLog|EnhancedConsoleLog`.
