@@ -486,3 +486,19 @@ Kiểm chứng: `check-custom-features.mjs` PASS 54 / WARN 0 / FAIL 0; `inject.m
 - `inject.mjs`: `--inplace` inject lỗi giữa chừng thì **rollback ngay** (xoá file overlay đã thêm, ghi lại nội dung các file đã chạm từ backup, dọn thư mục rỗng, xoá backupDir) rồi mới ném lỗi. Trước đây lỗi giữa chừng để lại cây nửa inject — mỗi lần auto-restart lại lỗi y hệt. Test: cố tình thêm hook trỏ anchor không tồn tại → inject exit 1 và `git status` trước/sau giống hệt nhau.
 - Changelog cũ nhắc PR #85 thực tế vẫn sót 5 chỗ; phần dọn nốt nằm ở PR #86.
 - `dev.mjs`: khi chính process bị yêu cầu dừng (SIGTERM/SIGINT/SIGHUP từ systemd hoặc Ctrl-C) thì trả exit 0 thay vì 1. Child chết do tín hiệu nên `code` là null; trước đây `finish(1)` làm một lần stop chủ động bị systemd ghi `failed` (Result=exit-code). Đã test: `systemctl stop 9router-dev` → `Result=success`, `ExecMainStatus=0`, prod được ExecStopPost bật lại, worktree restore sạch, state file được xoá.
+
+### 2026-12-23 — Dọn các custom không dùng: context-length, fail-tracker, migration 002, web fallback, badge FREE, Codex markers/subagent, .editorconfig
+
+Theo yêu cầu rà soát lại các custom ít/không dùng, đã bỏ (một PR):
+
+- **Context length system**: xoá `open-sse/diepxuan/contextLength/{cache,errorParser,index,modelsApi}.js`, route `src/app/api/models/context-lengths/route.js`, test `context-length-priority.test.mjs`, `open-sse/diepxuan/db/sharedDb.js` (chỉ context cache dùng). Gỡ hook: `auto-clean.mjs` (enrich `modelContexts`, fetch `/api/models/context-lengths`, `formatCtx` ở combo detail), `ui.mjs` (`resolveProviderModelsWithContext`, enrich `context_length` ở `/api/v1/models`), `registry.mjs` (học ctx từ lỗi 400 trong `accountFallback.js` + truyền model id ở `auth.js`). Nền v0.6.3 đã tự emit `context_length` trong `/v1/models` từ `capabilities.contextWindow`, nên client vẫn nhận đúng giới hạn tĩnh.
+- **Combo fail-skip tracker**: xoá `open-sse/diepxuan/comboFailTracker.js`, `comboHooks.js`, nhánh fail-skip + context-guard trong `core.mjs`; bỏ `resetComboFailTracker` khỏi `api/settings/route.js`. Giữ lại duy nhất edit "bỏ sleep cooldown 5s khi gặp 503/502/504".
+- **Migration 002**: xoá `src/lib/db/migrations/002-drop-rate-limit-tables.js` và hook đăng ký vào `migrations/index.js` (base chỉ có m001; giữ hook sẽ đụng version khi upstream thêm migration v2). Hai bảng rác `rate_limit_counters_diepxuan`/`auto_discovered_limits_diepxuan` vẫn còn trong DB hiện tại — không code nào đọc/ghi, có thể DROP tay.
+- **Web combo fallback**: xoá `src/diepxuan/sse/webComboFallback.js`; `fetch.js`/`search.js` trở về base (vẫn giữ `ensureDefaultCombo()` để đảm bảo default combo tồn tại).
+- **ModelFreeBadge**: xoá `ModelFreeBadge.jsx`, bỏ toàn bộ hook `ModelRow` (badge FREE + contextLength + formatCtx) — `ModelRow` về base.
+- **Codex model markers**: xoá `stripCodexModelMarkers.js` + test, bỏ hook translator và 2 lời gọi trong `responseModelOverride.js`.
+- **Codex subagent description**: xoá `src/diepxuan/app/dashboard/cli-tools/codex.js`; bỏ hook `CodexToolCard` và `codex-settings/route.js` (base dùng `[agents].default_subagent_model`).
+- **.editorconfig**: xoá khỏi overlay (base không có, không CI/lint nào đọc — kiểm chứng `grep editorconfig .github package.json` rỗng).
+- **Default combo**: giữ nguyên, nhưng rà lại luồng — thêm `ensureDefaultCombo()` vào `chat.js` (sau key-access) và `src/sse/handlers/{fetch,search}.js`; `resolveDefaultComboFallback()` vẫn chạy sau bypass và trước combo routing. Bổ sung **kiểm tra lại key-access** cho model đích sau khi rewrite sang `default`, tránh key bị giới hạn bị route sang combo ngoài allow-list.
+
+Kiểm chứng: `check-custom-features.mjs` PASS 46 / WARN 0 / FAIL 0 (39 hook entry, 34 overlay file); isolated inject 39/39 applied, 0 anchor miss; 6 file test fork (56 test) PASS: default-combo, feature-flags, combos-remove-models, responseModelOverride, passthroughModelOverride, codex-custom-tools-bridge; 4 file `node --test` PASS 21/21.

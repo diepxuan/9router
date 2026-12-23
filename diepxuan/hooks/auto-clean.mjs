@@ -86,11 +86,6 @@ export default [
     "file": "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
     "edits": [
       {
-        "find": "  const [showPicker, setShowPicker] = useState(false);\n  const [logs, setLogs] = useState([]);\n  const [testing, setTesting] = useState(false);\n  const [testResult, setTestResult] = useState(null);\n  const [testError, setTestError] = useState(\"\");\n  const [apiKey, setApiKey] = useState(\"\");",
-        "mode": "replace",
-        "insert": "  const [showPicker, setShowPicker] = useState(false);\n  const [logs, setLogs] = useState([]);\n  const [testing, setTesting] = useState(false);\nfunction formatCtx(n) {\n  if (!n || typeof n !== \"number\") return \"\";\n  if (n >= 1048576) return `${(n / 1048576).toFixed(0)}M ctx`;\n  if (n >= 1024) return `${Math.round(n / 1024)}K ctx`;\n  return `${n} ctx`;\n}\n  const [testResult, setTestResult] = useState(null);\n  const [testError, setTestError] = useState(\"\");\n  const [apiKey, setApiKey] = useState(\"\");"
-      },
-      {
         "find": "    return out;\n  }\n\n  if (loading) return <div className=\"text-text-muted text-sm\">Loading...</div>;\n  if (!combo) return notFound();\n",
         "mode": "replace",
         "insert": "    return out;\n  }\n\n  const [baseUrl, setBaseUrl] = useState(\"\");\n  useEffect(() => {\n    if (typeof window !== \"undefined\") {\n      setBaseUrl(window.location.origin);\n    }\n  }, []);\n\n  if (loading) return <div className=\"text-text-muted text-sm\">Loading...</div>;\n  if (!combo) return notFound();\n"
@@ -99,41 +94,6 @@ export default [
         "find": "  const examplePath = EXAMPLE_PATHS[combo.kind];\n  const exampleBody = combo.kind && EXAMPLE_BODIES[combo.kind] ? EXAMPLE_BODIES[combo.kind](combo.name) : null;\n  const curlExample = examplePath\n    ? `curl -X POST http://localhost:20128${examplePath} \\\\\\n  -H \"Content-Type: application/json\" \\\\\\n  -H \"Authorization: Bearer ${apiKey || \"YOUR_KEY\"}\" \\\\\\n  -d '${JSON.stringify(exampleBody)}'`\n    : \"\";\n  const backHref = getListingHref(combo.kind);\n",
         "mode": "replace",
         "insert": "  const examplePath = EXAMPLE_PATHS[combo.kind];\n  const exampleBody = combo.kind && EXAMPLE_BODIES[combo.kind] ? EXAMPLE_BODIES[combo.kind](combo.name) : null;\n  const curlExample = examplePath\n    ? `curl -X POST ${baseUrl || \"http://localhost:20128\"}${examplePath} \\\\\\n  -H \"Content-Type: application/json\" \\\\\\n  -H \"Authorization: Bearer ${apiKey || \"YOUR_KEY\"}\" \\\\\\n  -d '${JSON.stringify(exampleBody)}'`\n    : \"\";\n  const backHref = getListingHref(combo.kind);\n"
-      },
-      {
-        "find": "            No providers yet.\n          </div>\n        ) : (\n          <div className=\"flex flex-col gap-2\">\n            {providers.map((entry, idx) => {\n              const { providerId, model } = parseModelEntry(entry);\n              const p = AI_PROVIDERS[providerId];",
-        "mode": "replace",
-        "insert": "            No providers yet.\n          </div>\n        ) : (\n<div className=\"flex flex-col gap-2\">\n            {providers.map((entry, idx) => {\n              const { providerId, model } = parseModelEntry(entry);\n              const p = AI_PROVIDERS[providerId];"
-      },
-      {
-        "find": "                  <div className=\"min-w-0 flex-1\">\n                    <div className=\"text-sm font-medium truncate\">{p?.name || providerId}</div>\n                    {model && <code className=\"text-[10px] text-text-muted font-mono truncate block\">{model}</code>}\n                  </div>\n                  <div className=\"flex items-center gap-0.5\">\n                    <button onClick={() => handleMove(idx, -1)} disabled={idx === 0} className={`p-1 rounded ${idx === 0 ? \"text-text-muted/20\" : \"text-text-muted hover:text-primary hover:bg-black/5\"}`} title=\"Move up\">",
-        "mode": "replace",
-        "insert": "                  <div className=\"min-w-0 flex-1\">\n                    <div className=\"text-sm font-medium truncate\">{p?.name || providerId}</div>\n                    {model && <code className=\"text-[10px] text-text-muted font-mono truncate block\">{model}</code>}\n                    {(() => {\n                      const mc = (combo?.modelContexts || []).find(m => m.id === entry);\n                      const ctx = mc?.context_length;\n                      return ctx ? <span className=\"text-[10px] text-text-muted ml-1 shrink-0\">({formatCtx(ctx)})</span> : null;\n                    })()}\n                  </div>\n                  <div className=\"flex items-center gap-0.5\">\n                    <button onClick={() => handleMove(idx, -1)} disabled={idx === 0} className={`p-1 rounded ${idx === 0 ? \"text-text-muted/20\" : \"text-text-muted hover:text-primary hover:bg-black/5\"}`} title=\"Move up\">"
-      }
-    ]
-  },
-  {
-    "file": "src/app/(dashboard)/dashboard/providers/[id]/page.js",
-    "edits": [
-      {
-        "find": "  const [bulkProxyPoolId, setBulkProxyPoolId] = useState(\"__none__\");\n  const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);\n  const [providerStrategy, setProviderStrategy] = useState(null);\n  const [providerStickyLimit, setProviderStickyLimit] = useState(\"\");\n  const [thinkingMode, setThinkingMode] = useState(\"auto\");\n  const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });",
-        "mode": "replace",
-        "insert": "  const [bulkProxyPoolId, setBulkProxyPoolId] = useState(\"__none__\");\n  const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);\n  const [providerStrategy, setProviderStrategy] = useState(null);\n  const [modelContextLengths, setModelContextLengths] = useState({});\n  const [providerStickyLimit, setProviderStickyLimit] = useState(\"\");\n  const [thinkingMode, setThinkingMode] = useState(\"auto\");\n  const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });"
-      },
-      {
-        "find": "    ? liveModels\n    : applyQoderModelNames(staticModels, customModels, getProviderAlias(providerId));\n  const providerAlias = getProviderAlias(providerId);\n  \n  const isOpenAICompatible = isOpenAICompatibleProvider(providerId);\n  const isAnthropicCompatible = isAnthropicCompatibleProvider(providerId);\n  const isCompatible = isOpenAICompatible || isAnthropicCompatible;",
-        "mode": "replace",
-        "insert": "    ? liveModels\n    : applyQoderModelNames(staticModels, customModels, getProviderAlias(providerId));\n  const providerAlias = getProviderAlias(providerId);\n  const modelIdsKey = (models || []).map((m) => m?.id).filter(Boolean).join(\",\");\n  useEffect(() => {\n    const ids = (models || [])\n      .filter((m) => m?.id)\n      .map((m) => `${providerId}/${m.id}`);\n    if (ids.length === 0) return;\n    let cancelled = false;\n    fetch(`/api/models/context-lengths?ids=${encodeURIComponent(ids.join(\",\"))}`, { cache: \"no-store\" })\n      .then((r) => (r.ok ? r.json() : { contextLengths: {} }))\n      .then((data) => { if (!cancelled) setModelContextLengths(data.contextLengths || {}); })\n      .catch(() => {});\n    return () => { cancelled = true; };\n  }, [providerId, modelIdsKey]);\n\n  const isOpenAICompatible = isOpenAICompatibleProvider(providerId);\n  const isAnthropicCompatible = isAnthropicCompatibleProvider(providerId);\n  const isCompatible = isOpenAICompatible || isAnthropicCompatible;"
-      },
-      {
-        "find": "            isCustom\n            isFree={false}\n            caps={getCaps(`${providerId}/${model.id}`)}\n            thinkingSuffix={resolveThinkingSuffix(model.id)}\n          />\n        ))}",
-        "mode": "replace",
-        "insert": "            isCustom\n            isFree={false}\n            caps={getCaps(`${providerId}/${model.id}`)}\n            contextLength={modelContextLengths[`${providerId}/${model.id}`]}\n            thinkingSuffix={resolveThinkingSuffix(model.id)}\n          />\n        ))}"
-      },
-      {
-        "find": "              isFree={model.isFree}\n              onDisable={() => handleDisableModel(model.id)}\n              caps={getCaps(`${providerId}/${model.id}`)}\n              thinkingSuffix={resolveThinkingSuffix(model.id)}\n            />\n          );\n        })}",
-        "mode": "replace",
-        "insert": "              isFree={model.isFree}\n              onDisable={() => handleDisableModel(model.id)}\n              caps={getCaps(`${providerId}/${model.id}`)}\n              contextLength={modelContextLengths[`${providerId}/${model.id}`]}\n                thinkingSuffix={resolveThinkingSuffix(model.id)}\n            />\n          );\n        })}"
       }
     ]
   },
@@ -143,12 +103,12 @@ export default [
       {
         "find": "import { NextResponse } from \"next/server\";\nimport { getComboById, updateCombo, deleteCombo, getComboByName } from \"@/lib/localDb\";\nimport { resetComboRotation } from \"open-sse/services/combo.js\";\n\n// Validate combo name: only a-z, A-Z, 0-9, -, _\nconst VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;",
         "mode": "replace",
-        "insert": "import { NextResponse } from \"next/server\";\nimport { getContextLengthBatchCached, getStaticContextLength } from \"open-sse/diepxuan/contextLength/index.js\";\nimport { getComboById, updateCombo, deleteCombo, getComboByName, renameComboReferences } from \"@/lib/localDb\";\nimport { resetComboRotation } from \"open-sse/services/combo.js\";\nimport { DEFAULT_COMBO_NAME, ensureDefaultCombo } from \"@/diepxuan/lib/defaultCombo.js\";\n\n// Validate combo name: only a-z, A-Z, 0-9, -, _\nconst VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;"
+        "insert": "import { NextResponse } from \"next/server\";\nimport { getComboById, updateCombo, deleteCombo, getComboByName, renameComboReferences } from \"@/lib/localDb\";\nimport { resetComboRotation } from \"open-sse/services/combo.js\";\nimport { DEFAULT_COMBO_NAME, ensureDefaultCombo } from \"@/diepxuan/lib/defaultCombo.js\";\n\n// Validate combo name: only a-z, A-Z, 0-9, -, _\nconst VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;"
       },
       {
         "find": "    const combo = await getComboById(id);\n    \n    if (!combo) {\n      return NextResponse.json({ error: \"Combo not found\" }, { status: 404 });\n    }\n    \n    return NextResponse.json(combo);\n  } catch (error) {\n    console.log(\"Error fetching combo:\", error);",
         "mode": "replace",
-        "insert": "    const combo = await getComboById(id);\n    \n    if (!combo) {\n      await ensureDefaultCombo();\n      return NextResponse.json({ error: \"Combo not found\" }, { status: 404 });\n    }\n    \n    // diepxuan: enrich with runtime context length\n    const ctxMap = getContextLengthBatchCached((combo.models || []));\n    combo.modelContexts = (combo.models || []).map(m => ({\n      id: m,\n      context_length: ctxMap.get(m)?.contextLength || getStaticContextLength(m) || null,\n    }));\n    return NextResponse.json(combo);\n  } catch (error) {\n    console.log(\"Error fetching combo:\", error);"
+        "insert": "    const combo = await getComboById(id);\n    \n    if (!combo) {\n      await ensureDefaultCombo();\n      return NextResponse.json({ error: \"Combo not found\" }, { status: 404 });\n    }\n    \n    return NextResponse.json(combo);\n  } catch (error) {\n    console.log(\"Error fetching combo:\", error);"
       },
       {
         "find": "    \n    // Capture previous name to invalidate rotation state on rename\n    const prev = await getComboById(id);\n    const combo = await updateCombo(id, body);\n    \n    if (!combo) {",
@@ -173,12 +133,12 @@ export default [
       {
         "find": "import { NextResponse } from \"next/server\";\nimport { getCombos, createCombo, getComboByName } from \"@/lib/localDb\";\n\nexport const dynamic = \"force-dynamic\";\n",
         "mode": "replace",
-        "insert": "import { NextResponse } from \"next/server\";\nimport { getContextLengthBatchCached, getStaticContextLength } from \"open-sse/diepxuan/contextLength/index.js\";\nimport { getCombos, createCombo, getComboByName } from \"@/lib/localDb\";\nimport { DEFAULT_COMBO_NAME, ensureDefaultCombo, getCombosWithDefaultFirst } from \"@/diepxuan/lib/defaultCombo.js\";\n\nexport const dynamic = \"force-dynamic\";\n"
+        "insert": "import { NextResponse } from \"next/server\";\nimport { getCombos, createCombo, getComboByName } from \"@/lib/localDb\";\nimport { DEFAULT_COMBO_NAME, ensureDefaultCombo, getCombosWithDefaultFirst } from \"@/diepxuan/lib/defaultCombo.js\";\n\nexport const dynamic = \"force-dynamic\";\n"
       },
       {
         "find": "const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;\n\n// GET /api/combos - Get all combos\nexport async function GET() {\n  try {\n    const combos = await getCombos();\n    return NextResponse.json({ combos });\n  } catch (error) {\n    console.log(\"Error fetching combos:\", error);\n    return NextResponse.json({ error: \"Failed to fetch combos\" }, { status: 500 });",
         "mode": "replace",
-        "insert": "const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;\n\n// GET /api/combos - Get all combos\n// diepxuan: enrich model list with runtime context length\n  function enrichModels(models) {\n    if (!Array.isArray(models) || models.length === 0) return [];\n    const ctxMap = getContextLengthBatchCached(models);\n    return models.map(m => ({\n      id: m,\n      context_length: ctxMap.get(m)?.contextLength || getStaticContextLength(m) || null,\n    }));\n  }\nexport async function GET() {\n  try {\n    const combos = await getCombosWithDefaultFirst();\n    return NextResponse.json({ combos: combos.map(c => ({ ...c, modelContexts: enrichModels(c.models) })) });\n  } catch (error) {\n    console.log(\"Error fetching combos:\", error);\n    return NextResponse.json({ error: \"Failed to fetch combos\" }, { status: 500 });"
+        "insert": "const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\\-]+$/;\n\n// GET /api/combos - Get all combos\nexport async function GET() {\n  try {\n    const combos = await getCombosWithDefaultFirst();\n    return NextResponse.json({ combos });\n  } catch (error) {\n    console.log(\"Error fetching combos:\", error);\n    return NextResponse.json({ error: \"Failed to fetch combos\" }, { status: 500 });"
       },
       {
         "find": "      return NextResponse.json({ error: \"Name can only contain letters, numbers, -, _ and .\" }, { status: 400 });\n    }\n\n    // Check if name already exists\n    const existing = await getComboByName(name);\n    if (existing) {",
@@ -209,21 +169,6 @@ export default [
         "find": "        const res = await fetchWithConnectionProxy(\"https://integrate.api.nvidia.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"perplexity\": {\n        const res = await fetchWithConnectionProxy(\"https://api.perplexity.ai/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };",
         "mode": "replace",
         "insert": "        const res = await fetchWithConnectionProxy(\"https://integrate.api.nvidia.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"aihubmix\": {\n        const res = await fetchWithConnectionProxy(\"https://aihubmix.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"perplexity\": {\n        const res = await fetchWithConnectionProxy(\"https://api.perplexity.ai/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };"
-      }
-    ]
-  },
-  {
-    "file": "src/app/api/settings/route.js",
-    "edits": [
-      {
-        "find": "import { getSettings, updateSettings } from \"@/lib/localDb\";\nimport { applyOutboundProxyEnv } from \"@/lib/network/outboundProxy\";\nimport { resetComboRotation } from \"open-sse/services/combo.js\";\nimport bcrypt from \"bcryptjs\";\n\nexport const dynamic = \"force-dynamic\";",
-        "mode": "replace",
-        "insert": "import { getSettings, updateSettings } from \"@/lib/localDb\";\nimport { applyOutboundProxyEnv } from \"@/lib/network/outboundProxy\";\nimport { resetComboRotation } from \"open-sse/services/combo.js\";\nimport { resetComboFailTracker } from \"open-sse/diepxuan/comboFailTracker.js\";\nimport bcrypt from \"bcryptjs\";\n\nexport const dynamic = \"force-dynamic\";"
-      },
-      {
-        "find": "      Object.prototype.hasOwnProperty.call(body, \"comboStrategies\")\n    ) {\n      resetComboRotation();\n    }\n\n    if (",
-        "mode": "replace",
-        "insert": "      Object.prototype.hasOwnProperty.call(body, \"comboStrategies\")\n    ) {\n      resetComboRotation();\n      resetComboFailTracker();\n    }\n\n    if ("
       }
     ]
   },

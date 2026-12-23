@@ -17,16 +17,14 @@
   "features": [
     {
       "id": "ui-dashboard",
-      "description": "UI/Dashboard: CLI tools current-origin, Codex subagent, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
+      "description": "UI/Dashboard: CLI tools current-origin, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
       "overlayFiles": [
-        "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
-        "src/diepxuan/app/dashboard/cli-tools/codex.js"
+        "src/diepxuan/app/dashboard/cli-tools/baseUrl.js"
       ],
       "documentedFiles": [
         "next.config.mjs",
         "src/app/(dashboard)/dashboard/cli-tools/[toolId]/ToolDetailClient.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js",
-        "src/app/(dashboard)/dashboard/cli-tools/components/CodexToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/DeepSeekTuiToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/DefaultToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/GrokBuildToolCard.js",
@@ -34,30 +32,14 @@
         "src/app/(dashboard)/dashboard/cli-tools/components/JcodeToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/OpenClawToolCard.js",
         "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
-        "src/app/api/cli-tools/codex-settings/route.js",
         "src/shared/components/Header.js"
       ]
     },
     {
-      "id": "web-tool-combo-fallback",
-      "description": "Web search/fetch combo fallback khi không có provider input.",
-      "overlayFiles": [
-        "src/diepxuan/sse/webComboFallback.js"
-      ],
-      "documentedFiles": [
-        "src/sse/handlers/fetch.js",
-        "src/sse/handlers/search.js"
-      ]
-    },
-    {
       "id": "infrastructure",
-      "description": "Infrastructure: shared DB singleton, feature flag, debug log theo service, dev.sh, next.config, CI/CD, governance files, CLI package.",
+      "description": "Infrastructure: shared DB singleton, feature flag, dev.sh, next.config, CI/CD, governance files, CLI package.",
       "overlayFiles": [
-        ".editorconfig",
-        "open-sse/diepxuan/comboHooks.js",
         "src/diepxuan/shared/config/flags.js",
-        "src/diepxuan/sse/webComboFallback.js",
-        "src/lib/db/migrations/002-drop-rate-limit-tables.js",
         "tests/unit/diepxuan-feature-flags.test.js"
       ],
       "documentedFiles": [
@@ -83,38 +65,13 @@
       ]
     },
     {
-      "id": "context-length-system",
-      "description": "Context length: cache/API/error parser, /v1/models + /api/models/context-lengths enrichment, combo ctx skip, UI ctx badges, source priority api > static > error.",
-      "overlayFiles": [
-        "open-sse/diepxuan/comboHooks.js",
-        "open-sse/diepxuan/contextLength/cache.js",
-        "open-sse/diepxuan/contextLength/errorParser.js",
-        "open-sse/diepxuan/contextLength/index.js",
-        "open-sse/diepxuan/contextLength/modelsApi.js",
-        "src/app/api/models/context-lengths/route.js",
-        "tests/unit/context-length-priority.test.mjs"
-      ],
-      "documentedFiles": [
-        "open-sse/services/accountFallback.js",
-        "src/app/(dashboard)/dashboard/combos/page.js",
-        "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
-        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
-        "src/app/(dashboard)/dashboard/providers/[id]/page.js",
-        "src/app/api/combos/[id]/route.js",
-        "src/app/api/combos/route.js",
-        "src/app/api/v1/models/route.js"
-      ]
-    },
-    {
       "id": "fork-transformers-executors",
       "description": "Fork transformers & executors: cleanToolIds, stripBuiltinTools (config-driven), stripGroqIncompatible, paramSupportHooks, mimo-free 441, error observability.",
       "overlayFiles": [
         "open-sse/diepxuan/registry/minimax-cn.js",
         "open-sse/diepxuan/registry/minimax.js",
         "open-sse/diepxuan/transformers/stripBuiltinTools.js",
-        "open-sse/diepxuan/transformers/stripCodexModelMarkers.js",
-        "tests/unit/paramSupportHooks.test.mjs",
-        "tests/unit/stripCodexModelMarkers.test.mjs"
+        "tests/unit/paramSupportHooks.test.mjs"
       ],
       "documentedFiles": [
         "open-sse/executors/index.js",
@@ -154,7 +111,6 @@
         "open-sse/diepxuan/registry/tokenrouter.js",
         "open-sse/diepxuan/registry/zenmux.js",
         "public/providers/tokenrouter.png",
-        "src/diepxuan/app/dashboard/providers/ModelFreeBadge.jsx",
         "tests/translator/__snapshots__/golden-url-header.test.js.snap",
         "tests/unit/gemini-fork-registry.test.mjs",
         "tests/unit/openai-fork-registry.test.mjs"
@@ -163,7 +119,6 @@
         "open-sse/handlers/imageProviders/index.js",
         "open-sse/providers/capabilities.js",
         "open-sse/providers/registry/index.js",
-        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
         "src/app/api/providers/[id]/test/testUtils.js"
       ]
     },
@@ -171,7 +126,6 @@
       "id": "fork-layer-integrity",
       "description": "fork-layer-integrity",
       "overlayFiles": [
-        "open-sse/diepxuan/db/sharedDb.js",
         "open-sse/diepxuan/executors/default.js",
         "open-sse/diepxuan/executors/groq.js",
         "open-sse/diepxuan/nvidia/cleanToolIds.js",
@@ -188,10 +142,8 @@
         "open-sse/diepxuan/registry/zenmux.js",
         "open-sse/diepxuan/transformers/stripGroqIncompatible.js",
         "open-sse/diepxuan/translator/paramSupportHooks.js",
-        "src/app/api/models/context-lengths/route.js",
         "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
-        "src/diepxuan/shared/config/flags.js",
-        "src/diepxuan/sse/webComboFallback.js"
+        "src/diepxuan/shared/config/flags.js"
       ],
       "documentedFiles": [
         "open-sse/handlers/chatCore/nonStreamingHandler.js",
@@ -200,15 +152,13 @@
         "open-sse/providers/capabilities.js",
         "open-sse/providers/registry/index.js",
         "public/providers/agnes.png",
-        "src/app/(dashboard)/dashboard/providers/[id]/ModelRow.js",
         "src/app/api/providers/[id]/test/testUtils.js"
       ]
     },
     {
       "id": "default-combo",
-      "description": "Default LLM combo: auto-ensure `default` with [\"llmfree\"], pinned first in combo lists, delete/rename protected, unresolvable chat models fall back to it.",
+      "description": "Default LLM combo: auto-ensure `default` with [\"llmfree\"], pinned first, delete/rename protected, unresolvable chat models fall back to it; ensure on chat/v1 models/search/fetch entrypoints.",
       "overlayFiles": [
-        "open-sse/diepxuan/comboFailTracker.js",
         "src/diepxuan/lib/defaultCombo.js",
         "tests/unit/combo-immediate-fallback-node.test.mjs",
         "tests/unit/combos-remove-models.test.js",
