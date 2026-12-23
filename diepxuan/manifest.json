@@ -19,16 +19,9 @@
       "id": "ui-dashboard",
       "description": "UI/Dashboard: Enhanced Console Log, CLI tools current-origin, Codex subagent, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
       "overlayFiles": [
-        "src/app/api/diepxuan/console-log/live/route.js",
-        "src/app/api/diepxuan/console-log/live/stream/route.js",
         "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
         "src/diepxuan/app/dashboard/cli-tools/codex.js",
-        "src/diepxuan/app/dashboard/console-log/EnhancedConsoleLog.jsx",
-        "src/diepxuan/app/dashboard/console-log/LiveConsoleHeader.jsx",
-        "src/diepxuan/app/dashboard/console-log/LiveFallbackChain.jsx",
-        "src/diepxuan/app/dashboard/console-log/index.js",
-        "src/diepxuan/lib/consoleLogLiveTracker.js",
-        "tests/unit/diepxuan-console-log-tracker.test.mjs"
+        "src/diepxuan/lib/consoleLogLiveTracker.js"
       ],
       "documentedFiles": [
         "next.config.mjs",
@@ -201,7 +194,6 @@
         "open-sse/diepxuan/translator/paramSupportHooks.js",
         "src/app/api/models/context-lengths/route.js",
         "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
-        "src/diepxuan/app/dashboard/console-log/EnhancedConsoleLog.jsx",
         "src/diepxuan/shared/config/flags.js",
         "src/diepxuan/sse/webComboFallback.js"
       ],
