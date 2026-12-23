@@ -152,23 +152,23 @@ async function injectInto(target, { skipOverlay = false, backupDir = null } = {}
   let applied = 0, skipped = 0;
   for (const entry of hooks) {
     try {
-    const dest = path.join(target, entry.file);
-    if (!fs.existsSync(dest)) {
-      if (entry.optional) { skipped++; continue; }
-      throw new Error(`[${entry._origin}] base file missing: ${entry.file}`);
-    }
-    let text = fs.readFileSync(dest, "utf8");
-    const before = text;
-    for (const edit of entry.edits) text = applyEdit(text, edit, entry.file);
-    if (text !== before) {
-      if (backupDir && !touched.includes(entry.file)) {
-        fs.mkdirSync(backupDir, { recursive: true });
-        fs.writeFileSync(path.join(backupDir, entry.file.replace(/[\\/]/g, "__")), before);
+      const dest = path.join(target, entry.file);
+      if (!fs.existsSync(dest)) {
+        if (entry.optional) { skipped++; continue; }
+        throw new Error(`[${entry._origin}] base file missing: ${entry.file}`);
       }
-      fs.writeFileSync(dest, text);
-      if (!touched.includes(entry.file)) touched.push(entry.file);
-    }
-    applied++;
+      let text = fs.readFileSync(dest, "utf8");
+      const before = text;
+      for (const edit of entry.edits) text = applyEdit(text, edit, entry.file);
+      if (text !== before) {
+        if (backupDir && !touched.includes(entry.file)) {
+          fs.mkdirSync(backupDir, { recursive: true });
+          fs.writeFileSync(path.join(backupDir, entry.file.replace(/[\\/]/g, "__")), before);
+        }
+        fs.writeFileSync(dest, text);
+        if (!touched.includes(entry.file)) touched.push(entry.file);
+      }
+      applied++;
     } catch (err) {
       // In-place injection failed half-way. Leaving the tree half-injected makes
       // every following dev start fail on the same anchor, so unpick what we did.
