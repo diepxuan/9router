@@ -31,11 +31,15 @@ jobs:
         run: node diepxuan/scripts/check-custom-features.mjs
 
       # The fork layer is a build-time overlay: upstream base files are never
-      # edited in git. --inplace injects diepxuan/overlay + diepxuan/hooks into
-      # the checkout, runs `npm run build`, then restores the checkout, so
-      # .next/standalone stays available for the CLI packaging step below.
+      # edited in git. Inject ONCE into the checkout and keep it injected until
+      # the final restore below — cli/scripts/build-cli.js runs `npm run build`
+      # a second time (NEXT_DIST_DIR=.next-cli-build), so restoring right after
+      # the app build would ship a CLI package with no fork layer.
+      - name: Inject fork overlay
+        run: node diepxuan/scripts/inject.mjs --inplace --json > "$RUNNER_TEMP/overlay-stats.json"
+
       - name: Build Next.js app (overlay)
-        run: node diepxuan/scripts/build.mjs --inplace
+        run: npm run build
 
       - name: Build CLI with custom app
         working-directory: cli
@@ -75,3 +79,9 @@ jobs:
         run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Restore the checkout (undo the overlay) even if a build/publish step
+      # failed, so later steps and the runner's post-job cleanup see a clean tree.
+      - name: Restore checkout (remove overlay)
+        if: always()
+        run: node diepxuan/scripts/restore.mjs --from "$RUNNER_TEMP/overlay-stats.json" || true
