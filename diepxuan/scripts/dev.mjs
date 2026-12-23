@@ -79,14 +79,20 @@ async function main() {
     process.exit(code ?? 0);
   };
 
+  // Set when WE are being asked to stop (systemd stop, Ctrl-C). The child dies
+  // from the forwarded signal, so its status is null; without this flag we would
+  // report exit 1 and systemd would mark an intentional stop as `failed`.
+  let stopSignal = null;
+
   const child = spawn("npm", ["run", "dev", "--", "--port", String(port)], { cwd: REPO_ROOT, stdio: "inherit" });
-  child.on("exit", (code, signal) => finish(code ?? (signal ? 1 : 0)));
+  child.on("exit", (code, signal) => finish(stopSignal ? 0 : (code ?? (signal ? 1 : 0))));
   child.on("error", (err) => {
     console.error(`[dev] spawn failed: ${err.message}`);
-    finish(1);
+    finish(stopSignal ? 0 : 1);
   });
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(sig, () => {
+      stopSignal = sig;
       try { child.kill(sig); } catch { /* already gone */ }
     });
   }
