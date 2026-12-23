@@ -8,8 +8,10 @@
 //                       packaging script reads .next/standalone from the root.
 //
 // Usage:
-//   node diepxuan/scripts/build.mjs [--base master] [--workdir DIR] [--keep]
+//   node diepxuan/scripts/build.mjs [--base <ref>] [--workdir DIR] [--keep]
 //                                   [--out DIR] [--inplace]
+//
+// --base defaults to diepxuan/manifest.json architecture.baseRef (pinned v0.6.3).
 
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";

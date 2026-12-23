@@ -17,6 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveBaseRef, resolveSha } from "./base-ref.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FORK_ROOT = path.resolve(HERE, "..");
@@ -26,8 +27,7 @@ const overlayDir = path.join(FORK_ROOT, "overlay");
 const hooksDir = path.join(FORK_ROOT, "hooks");
 
 const argv = process.argv.slice(2);
-const baseIdx = argv.indexOf("--base");
-const baseRef = baseIdx >= 0 ? argv[baseIdx + 1] : (process.env.DIEPXUAN_BASE || "master");
+const baseRef = resolveBaseRef(argv);
 
 const results = [];
 function record(status, scope, message) {
