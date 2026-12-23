@@ -12,8 +12,10 @@ const geminiEntries = registry.filter((entry) => entry.id === "gemini");
 const active = geminiEntries.at(-1);
 const byId = new Map(active.models.map((model) => [model.id, model]));
 
-test("Gemini fork registry is wired last", () => {
-  assert.equal(geminiEntries.length, 2);
+test("Gemini fork registry overrides the upstream entry in place (id stays unique)", () => {
+  const all = registry.map((entry) => entry.id);
+  assert.equal(new Set(all).size, all.length, "registry ids must be unique");
+  assert.equal(geminiEntries.length, 1);
   assert.equal(byId.has("gemini-3.6-flash"), true);
 });
 

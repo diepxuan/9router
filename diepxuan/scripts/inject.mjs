@@ -129,11 +129,24 @@ async function injectInto(target, { skipOverlay = false, backupDir = null } = {}
   const hooks = await loadHooks();
 
   // overlay
-  const added = listOverlayFiles();
+  const overlayFiles = listOverlayFiles();
+  // An overlay file can OVERWRITE an existing base file (e.g. public/providers/*.png,
+  // tests/translator/__snapshots__/*.snap). Those are NOT "added": the original
+  // base content must be backed up and reported in `touched` so restore rewrites
+  // it instead of deleting the file.
+  const overwritten = overlayFiles.filter((rel) => fs.existsSync(path.join(target, rel)));
+  if (backupDir) {
+    fs.mkdirSync(backupDir, { recursive: true });
+    for (const rel of overwritten) {
+      const before = fs.readFileSync(path.join(target, rel));
+      fs.writeFileSync(path.join(backupDir, rel.replace(/[\\/]/g, "__")), before);
+    }
+  }
   copyDir(OVERLAY_DIR, target);
+  const added = overlayFiles.filter((rel) => !overwritten.includes(rel));
 
   // anchors
-  const touched = [];
+  const touched = [...overwritten];
   let applied = 0, skipped = 0;
   for (const entry of hooks) {
     const dest = path.join(target, entry.file);
@@ -145,12 +158,12 @@ async function injectInto(target, { skipOverlay = false, backupDir = null } = {}
     const before = text;
     for (const edit of entry.edits) text = applyEdit(text, edit, entry.file);
     if (text !== before) {
-      if (backupDir) {
+      if (backupDir && !touched.includes(entry.file)) {
         fs.mkdirSync(backupDir, { recursive: true });
         fs.writeFileSync(path.join(backupDir, entry.file.replace(/[\\/]/g, "__")), before);
       }
       fs.writeFileSync(dest, text);
-      touched.push(entry.file);
+      if (!touched.includes(entry.file)) touched.push(entry.file);
     }
     applied++;
   }

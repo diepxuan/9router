@@ -322,11 +322,7 @@ export default [
         mode: "replace",
         insert: "              value={name}\n              onChange={isDefault ? undefined : handleNameChange}\n              placeholder=\"my-combo\"\n              error={nameError}\n              disabled={isDefault}\n            />\n",
       },
-      {
-        find: "                      <span className=\"truncate\">{model}</span>\n                      <CapacityBadges caps={getCaps?.(model)} />\n",
-        mode: "replace",
-        insert: "                      <span className=\"truncate\">{model}</span>\n                      <CapacityBadges caps={getCaps?.(model)} />\n                      {(() => {\n                        const mc = (combo.modelContexts || []).find(m => m.id === model);\n                        const ctx = mc?.context_length;\n                        return ctx ? <span className=\"text-[10px] text-text-muted\">({ctx >= 1048576 ? `${(ctx / 1048576).toFixed(0)}M` : ctx >= 1024 ? `${Math.round(ctx / 1024)}K` : ctx})</span> : null;\n                      })()}\n",
-      },
+
     ],
   },
 
