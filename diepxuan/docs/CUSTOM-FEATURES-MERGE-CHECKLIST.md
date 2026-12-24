@@ -125,7 +125,7 @@ Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.t
 - Xoá error observability (`error.js` 4 edit + `chatCore.js` 2 edit: `errorBody`, `errorType`, `errorCode`, `messageCount`, `body`) — không consumer nào đọc, và `saveRequestDetail` không nhận tham số thứ 2 nên `messageCount` chưa bao giờ được lưu.
 - `hasFree: true` (metadata chết, không consumer) xoá khỏi `aihubmix.js`, `llmgateway.js`, `zenmux.js`.
 - `allowedDevOrigins`: giữ `localhost`, `9router.diepxuan.corp`, `10.0.0.101`; bỏ `10.0.0.122`.
-- Manifest viết lại: 8 feature → 7 feature, 25 overlay file, không trùng lặp claim, bỏ documentedFiles không có hook nào chạm.
+- Manifest viết lại: 8 feature (thêm `combo-extra`), 25 overlay file / 54 documentedFile, không claim trùng nhau, bỏ documentedFiles không có hook nào chạm (`agnes.png`, `openai-responses.js`).
 - DB: DROP `model_context_info_diepxuan` (36 dòng rác từ context-length đã bỏ; backup `~/.9router/db/diepxuan-orphan-tables-2026-12-23.json`). Hai bảng rate-limit đã drop tay ở PR #88.
 - Tài liệu: viết lại checklist (bỏ section đã xoá) + dọn `diepxuan/governance/MEMORY.md` các dòng stale.
 
