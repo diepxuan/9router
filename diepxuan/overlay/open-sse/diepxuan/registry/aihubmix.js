@@ -14,7 +14,6 @@ export default {
   uiAlias: "ahm",
   category: "apikey",
   authType: "apikey",
-  hasFree: true,
   display: {
     name: "AIHubMix",
     icon: "layers",

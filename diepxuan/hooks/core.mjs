@@ -113,16 +113,6 @@ export default [
         "insert": "  // diepxuan: capture the combo name the client originally requested so we can\n  // restore it on the response (Codex CLI leaks the upstream model name via its\n  // `modelname[>` delimiter otherwise).\n  const originalClientModel = captureOriginalRequestedModel(clientRawRequest, body);\n"
       },
       {
-        "find": "    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)\n      .finally(() => pending?.finish(true));\n",
-        "mode": "replace",
-        "insert": "    // diepxuan: capture raw upstream body + structured error fields so root-cause\n    // analysis does not lose info (type/code/etc.) that `message` strips.\n    const {\n      statusCode,\n      message,\n      resetsAtMs,\n      body: upstreamBody,\n      errorBody: upstreamErrorBody,\n    } = await parseUpstreamError(providerResponse, executor)\n      .finally(() => pending?.finish(true));\n    const messageCount = Array.isArray(translatedBody?.messages)\n      ? translatedBody.messages.length\n      : Array.isArray(body?.messages)\n        ? body.messages.length\n        : Array.isArray(body?.input)\n          ? body.input.length\n          : 0;\n    const errorType = upstreamErrorBody && typeof upstreamErrorBody === \"object\"\n      ? upstreamErrorBody.error?.type || upstreamErrorBody.type || undefined : undefined;\n    const errorCode = upstreamErrorBody && typeof upstreamErrorBody === \"object\"\n      ? upstreamErrorBody.error?.code ?? upstreamErrorBody.code ?? undefined : undefined;\n"
-      },
-      {
-        "find": "      response: { error: message, status: statusCode, thinking: null },\n      pxpipe: pxpipeSummary,\n      status: \"error\"\n    })).catch(() => { });\n",
-        "mode": "replace",
-        "insert": "      response: {\n        error: message, status: statusCode, thinking: null,\n        errorType, errorCode, errorBody: upstreamErrorBody, body: upstreamBody,\n      },\n      pxpipe: pxpipeSummary,\n      status: \"error\"\n    }), { messageCount }).catch(() => { });\n"
-      },
-      {
         "find": "  if (!stream) {\n    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });\n    streamController.handleComplete();\n    return result;\n  }\n",
         "mode": "replace",
         "insert": "  if (!stream) {\n    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });\n    streamController.handleComplete();\n    return { ...result, response: wrapNonStreamingResponseWithModelOverride(result.response, originalClientModel) };\n  }\n"

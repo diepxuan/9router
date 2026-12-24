@@ -18,7 +18,6 @@ export default {
   uiAlias: "llm",
   category: "apikey",
   authType: "apikey",
-  hasFree: true,
   display: {
     name: "LLMGateway",
     icon: "hub",

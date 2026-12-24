@@ -17,7 +17,6 @@ export default {
   uiAlias: "zm",
   category: "apikey",
   authType: "apikey",
-  hasFree: true,
   display: {
     name: "ZenMux",
     icon: "alt_route",
