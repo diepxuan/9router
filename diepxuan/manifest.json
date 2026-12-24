@@ -112,19 +112,22 @@
     },
     {
       "id": "provider-registry-expansion",
-      "description": "Provider registry & capabilities: fork-only AIHubMix / ZenMux / LLMGateway, Agnes image models, NVIDIA free catalog refresh.",
+      "description": "Provider registry & capabilities: fork-only AIHubMix / ZenMux / LLMGateway / FreeAI, Agnes image models, NVIDIA free catalog refresh.",
       "overlayFiles": [
         "open-sse/diepxuan/registry/agnes.js",
         "open-sse/diepxuan/registry/aihubmix.js",
         "open-sse/diepxuan/registry/llmgateway.js",
         "open-sse/diepxuan/registry/zenmux.js",
         "open-sse/diepxuan/registry/nvidia.js",
-        "tests/translator/__snapshots__/golden-url-header.test.js.snap"
+        "tests/translator/__snapshots__/golden-url-header.test.js.snap",
+        "open-sse/diepxuan/registry/freeai.js",
+        "tests/unit/freeai-provider.test.mjs"
       ],
       "documentedFiles": [
         "open-sse/providers/registry/index.js",
         "open-sse/handlers/imageProviders/index.js",
-        "src/app/api/providers/[id]/test/testUtils.js"
+        "src/app/api/providers/[id]/test/testUtils.js",
+        "open-sse/providers/capabilities.js"
       ]
     },
     {

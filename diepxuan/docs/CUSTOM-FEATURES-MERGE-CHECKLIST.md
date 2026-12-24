@@ -16,7 +16,8 @@
 
 | Feature | File chính |
 |---|---|
-| AIHubMix / ZenMux / LLMGateway (fork-only, upstream chưa có) | `open-sse/diepxuan/registry/aihubmix.js`, `zenmux.js`, `llmgateway.js` |
+| AIHubMix / ZenMux / LLMGateway / FreeAI (fork-only, upstream chưa có) | `open-sse/diepxuan/registry/aihubmix.js`, `zenmux.js`, `llmgateway.js`, `freeai.js` |
+| FreeAI capabilities (context window thật từ `/models`) | `open-sse/providers/capabilities.js` (`PROVIDER_CAPABILITIES["freeai"]`) |
 | Agnes image models | `open-sse/diepxuan/registry/agnes.js`, `open-sse/handlers/imageProviders/index.js` |
 | NVIDIA free catalog (refresh + remove EOL) | `open-sse/diepxuan/registry/nvidia.js` |
 | MiniMax / MiniMax-CN stripBuiltinTools config | `open-sse/diepxuan/registry/minimax.js`, `minimax-cn.js` |
@@ -102,6 +103,7 @@ Cả ba PASS mới push.
 | `tests/unit/combo-immediate-fallback-node.test.mjs` | combo không sleep khi 503/502/504/timeout |
 | `tests/unit/combos-remove-models.test.js` | disable model → xoá khỏi combos |
 | `tests/unit/diepxuan-feature-flags.test.js` | `DIEPXUAN_ENABLED` / safe mode |
+| `tests/unit/freeai-provider.test.mjs` | provider `freeai` (alias `fai`), 8 model free + context window, capabilities |
 
 Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.test.js` trong `tests/`.
 
@@ -112,8 +114,20 @@ Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.t
 - Gọi `/v1/chat/completions` với model không tồn tại → log `Invalid model format, using default combo`, chạy `default`
 - `/v1/models`: `context_length` lấy từ base (capabilities) — không còn custom context-length layer
 - `/api/models/context-lengths` → 404 (đã bỏ)
+- FreeAI: `curl .../v1/chat/completions -d '{"model":"fai/auto/coding:free",...}'` → 200; `GET /api/providers` có card `FreeAI` (nhóm Free Tier); `/v1/models` có 8 model `fai/...` kèm `context_length` đúng (128k → 1048576)
 
 ## Lịch sử thay đổi
+
+### 2026-12-24 — Thêm provider FreeAI (freeai.com) + 8 model free
+
+- Registry fork layer: `open-sse/diepxuan/registry/freeai.js` — `id: freeai`, `alias: fai`, `uiAlias: fai`, `category: freeTier`, OpenAI-compatible, `passthroughModels: true`.
+- 8 model free (verify live `GET https://www.freeai.com/api/v1/models` ngày 2026-12-24, mọi entry `free: true`): `auto/coding:free`, `auto/chat:free`, `auto/reasoning:free`, `cheaperinference/nemotron-3.5-lightning-free`, `cheaperinference/glyph-cluster`, `cheaperinference/beam-contributor`, `cheaperinference/flint-v1.1`, `cheaperinference/toolcall`.
+- `open-sse/providers/capabilities.js`: `PROVIDER_CAPABILITIES["freeai"]` theo đúng `context_length` của endpoint (128000 / 256000 / 262144 / 1000000 / 1048576), reasoning cho `auto/reasoning:free` + `nemotron-3.5-lightning-free`.
+- Wiring: `d4` append trong `providers/registry/index.js`, case test key `freeai` trong `testUtils.js`, snapshot golden-url-header thêm 2 entry `freeai`.
+- Không khai báo `modelsFetcher`: endpoint `/models` yêu cầu auth (401 nếu thiếu token), proxy dashboard không gửi token.
+- DB: chuyển connection của node `openai-compatible-chat-fcc8361f...` (prefix `fai`) sang provider built-in `freeai`, xoá node + 8 customModels cũ, giữ nguyên combo `llmfree` (`fai/auto/coding:free`). Backup: `~/.9router/db/freeai-node-migration-backup-2026-12-24.json`.
+- Test: `tests/unit/freeai-provider.test.mjs` (3 test).
+- Verify: checker PASS, isolated inject 38 hook entry / 26 overlay file, `node --test` 3/3, vitest golden 179/179 (7 fail là 7 fail sẵn có của base), smoke `fai/auto/chat:free` qua proxy.
 
 ### 2026-12-23 — Dọn các custom không dùng (PR #88)
 

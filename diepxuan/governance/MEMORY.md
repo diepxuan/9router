@@ -33,7 +33,7 @@ Mô tả chung về kiến trúc (RTK / Fallback / Multi-account / Format Transl
 
 | Provider | Trạng thái fork layer |
 |----------|----------------------|
-| AIHubMix / ZenMux / LLMGateway | Provider fork-only (upstream chưa có), định nghĩa trong `open-sse/diepxuan/registry/` |
+| AIHubMix / ZenMux / LLMGateway / FreeAI | Provider fork-only (upstream chưa có), định nghĩa trong `open-sse/diepxuan/registry/` |
 | Agnes | Chỉ thêm image models; chat models lấy từ base |
 | NVIDIA | Refresh catalog free + clean tool ids + param hooks |
 | MiniMax / MiniMax-CN | `stripBuiltinTools` config cho Codex CLI |
@@ -67,6 +67,7 @@ Các provider còn lại (gemini, groq, kilocode, openai, qoder, tokenrouter, �
 
 | Ngày | Sự kiện |
 |------|---------|
+| 2026-12-24 | PR #90: thêm provider FreeAI (freeai.com) + 8 model free + capabilities; DB connection node chuyển sang `freeai`. |
 | 2026-12-23 | PR #89: dọn tiếp custom trùng base + tài liệu + manifest + DB + `hasFree`. |
 | 2026-12-23 | PR #88: dọn context-length, fail-tracker, migration 002, web fallback, badge FREE, Codex markers/subagent, `.editorconfig`. |
 | 2026-12-23 | PR #85/#86: xoá custom console-log còn sót + fix CI. |
