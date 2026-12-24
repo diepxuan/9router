@@ -163,6 +163,16 @@ export default [
     ]
   },
   {
+    "file": "src/app/api/providers/[id]/test/testUtils.js",
+    "edits": [
+      {
+        "find": "        const res = await fetchWithConnectionProxy(\"https://integrate.api.nvidia.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"perplexity\": {\n        const res = await fetchWithConnectionProxy(\"https://api.perplexity.ai/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };",
+        "mode": "replace",
+        "insert": "        const res = await fetchWithConnectionProxy(\"https://integrate.api.nvidia.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"aihubmix\": {\n        const res = await fetchWithConnectionProxy(\"https://aihubmix.com/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };\n      }\n      case \"perplexity\": {\n        const res = await fetchWithConnectionProxy(\"https://api.perplexity.ai/v1/models\", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);\n        return { valid: res.ok, error: res.ok ? null : \"Invalid API key\" };"
+      }
+    ]
+  },
+  {
     "file": "src/lib/db/index.js",
     "edits": [
       {

@@ -123,7 +123,6 @@ Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.t
 
 - Xoá toàn bộ override registry trùng base upstream: `tokenrouter.js`, `qoder.js`, `gemini.js`, `kilocode.js`, `groq.js`, `openai.js` (+ `executors/groq.js`, `transformers/stripGroqIncompatible.js`, test gemini/openai fork registry, `public/providers/tokenrouter.png`, hook capabilities Groq). Các provider giờ lấy registry base.
 - Xoá error observability (`error.js` 4 edit + `chatCore.js` 2 edit: `errorBody`, `errorType`, `errorCode`, `messageCount`, `body`) — không consumer nào đọc, và `saveRequestDetail` không nhận tham số thứ 2 nên `messageCount` chưa bao giờ được lưu.
-- Xoá hook `aihubmix` trong `testUtils.js` (đi cùng override provider fork-only đã bỏ).
 - `hasFree: true` (metadata chết, không consumer) xoá khỏi `aihubmix.js`, `llmgateway.js`, `zenmux.js`.
 - `allowedDevOrigins`: giữ `localhost`, `9router.diepxuan.corp`, `10.0.0.101`; bỏ `10.0.0.122`.
 - Manifest viết lại: 8 feature → 7 feature, 25 overlay file, không trùng lặp claim, bỏ documentedFiles không có hook nào chạm.
