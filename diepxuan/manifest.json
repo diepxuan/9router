@@ -17,12 +17,11 @@
   "features": [
     {
       "id": "ui-dashboard",
-      "description": "UI/Dashboard: CLI tools current-origin, combo curl baseUrl, DonateModal removal, i18n vi, combo list A-Z.",
+      "description": "UI/Dashboard: CLI tools current-origin baseUrl, combo curl baseUrl, DonateModal removal, combo list A-Z.",
       "overlayFiles": [
         "src/diepxuan/app/dashboard/cli-tools/baseUrl.js"
       ],
       "documentedFiles": [
-        "next.config.mjs",
         "src/app/(dashboard)/dashboard/cli-tools/[toolId]/ToolDetailClient.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/DeepSeekTuiToolCard.js",
@@ -31,19 +30,35 @@
         "src/app/(dashboard)/dashboard/cli-tools/components/HermesToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/JcodeToolCard.js",
         "src/app/(dashboard)/dashboard/cli-tools/components/OpenClawToolCard.js",
-        "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js",
-        "src/shared/components/Header.js"
+        "src/app/(dashboard)/dashboard/media-providers/combo/[id]/page.js"
+      ]
+    },
+    {
+      "id": "combo-extra",
+      "description": "Combo UI/API extras: default pinned first + delete/rename guards, A-Z list, DonateModal removal, i18n vi, combo model cascade on disable + rename fan-out.",
+      "overlayFiles": [],
+      "documentedFiles": [
+        "src/shared/components/Header.js",
+        "src/app/(dashboard)/dashboard/combos/page.js",
+        "src/app/api/combos/route.js",
+        "src/app/api/combos/[id]/route.js",
+        "src/app/api/models/disabled/route.js",
+        "src/lib/db/index.js",
+        "src/lib/db/repos/combosRepo.js",
+        "src/lib/localDb.js",
+        "public/i18n/literals/vi.json"
       ]
     },
     {
       "id": "infrastructure",
-      "description": "Infrastructure: shared DB singleton, feature flag, dev.sh, next.config, CI/CD, governance files, CLI package.",
+      "description": "Infrastructure: feature flag, dev.sh, next.config dev origins, .gitignore local state, CI/CD, governance files, CLI package.",
       "overlayFiles": [
         "src/diepxuan/shared/config/flags.js",
         "tests/unit/diepxuan-feature-flags.test.js"
       ],
       "documentedFiles": [
         ".github/workflows/build-and-deploy.yml",
+        ".gitignore",
         ".npmignore",
         "Dockerfile",
         "captain-definition",
@@ -66,18 +81,19 @@
     },
     {
       "id": "fork-transformers-executors",
-      "description": "Fork transformers & executors: cleanToolIds, stripBuiltinTools (config-driven), stripGroqIncompatible, paramSupportHooks, mimo-free 441, error observability.",
+      "description": "Fork transformers & executors: NVIDIA cleanToolIds + paramSupportHooks (strip text, inject max_tokens, TokenRouter clamp/flatten/coalesce), stripBuiltinTools (MiniMax config-driven), DiepxuanDefaultExecutor.",
       "overlayFiles": [
-        "open-sse/diepxuan/registry/minimax-cn.js",
-        "open-sse/diepxuan/registry/minimax.js",
+        "open-sse/diepxuan/executors/default.js",
+        "open-sse/diepxuan/nvidia/cleanToolIds.js",
+        "open-sse/diepxuan/translator/paramSupportHooks.js",
         "open-sse/diepxuan/transformers/stripBuiltinTools.js",
+        "open-sse/diepxuan/registry/minimax.js",
+        "open-sse/diepxuan/registry/minimax-cn.js",
         "tests/unit/paramSupportHooks.test.mjs"
       ],
       "documentedFiles": [
         "open-sse/executors/index.js",
-        "open-sse/handlers/chatCore.js",
-        "open-sse/translator/index.js",
-        "open-sse/utils/error.js"
+        "open-sse/translator/index.js"
       ]
     },
     {
@@ -90,68 +106,24 @@
       ],
       "documentedFiles": [
         "open-sse/handlers/chatCore.js",
+        "open-sse/handlers/chatCore/streamingHandler.js",
         "open-sse/utils/stream.js"
       ]
     },
     {
       "id": "provider-registry-expansion",
-      "description": "Provider registry & capabilities: AIHubMix, TokenRouter, ZenMux, Agnes, Groq, Qoder, NVIDIA free catalog, OpenAI chat registry, LLMGateway, Kilo Code, MiniMax strip config. Gemini free tier override.",
+      "description": "Provider registry & capabilities: fork-only AIHubMix / ZenMux / LLMGateway, Agnes image models, NVIDIA free catalog refresh.",
       "overlayFiles": [
         "open-sse/diepxuan/registry/agnes.js",
         "open-sse/diepxuan/registry/aihubmix.js",
-        "open-sse/diepxuan/registry/gemini.js",
-        "open-sse/diepxuan/registry/groq.js",
-        "open-sse/diepxuan/registry/kilocode.js",
         "open-sse/diepxuan/registry/llmgateway.js",
-        "open-sse/diepxuan/registry/minimax-cn.js",
-        "open-sse/diepxuan/registry/minimax.js",
-        "open-sse/diepxuan/registry/nvidia.js",
-        "open-sse/diepxuan/registry/openai.js",
-        "open-sse/diepxuan/registry/qoder.js",
-        "open-sse/diepxuan/registry/tokenrouter.js",
         "open-sse/diepxuan/registry/zenmux.js",
-        "public/providers/tokenrouter.png",
-        "tests/translator/__snapshots__/golden-url-header.test.js.snap",
-        "tests/unit/gemini-fork-registry.test.mjs",
-        "tests/unit/openai-fork-registry.test.mjs"
+        "open-sse/diepxuan/registry/nvidia.js",
+        "tests/translator/__snapshots__/golden-url-header.test.js.snap"
       ],
       "documentedFiles": [
-        "open-sse/handlers/imageProviders/index.js",
-        "open-sse/providers/capabilities.js",
         "open-sse/providers/registry/index.js",
-        "src/app/api/providers/[id]/test/testUtils.js"
-      ]
-    },
-    {
-      "id": "fork-layer-integrity",
-      "description": "fork-layer-integrity",
-      "overlayFiles": [
-        "open-sse/diepxuan/executors/default.js",
-        "open-sse/diepxuan/executors/groq.js",
-        "open-sse/diepxuan/nvidia/cleanToolIds.js",
-        "open-sse/diepxuan/registry/agnes.js",
-        "open-sse/diepxuan/registry/aihubmix.js",
-        "open-sse/diepxuan/registry/groq.js",
-        "open-sse/diepxuan/registry/kilocode.js",
-        "open-sse/diepxuan/registry/llmgateway.js",
-        "open-sse/diepxuan/registry/minimax-cn.js",
-        "open-sse/diepxuan/registry/minimax.js",
-        "open-sse/diepxuan/registry/nvidia.js",
-        "open-sse/diepxuan/registry/openai.js",
-        "open-sse/diepxuan/registry/qoder.js",
-        "open-sse/diepxuan/registry/zenmux.js",
-        "open-sse/diepxuan/transformers/stripGroqIncompatible.js",
-        "open-sse/diepxuan/translator/paramSupportHooks.js",
-        "src/diepxuan/app/dashboard/cli-tools/baseUrl.js",
-        "src/diepxuan/shared/config/flags.js"
-      ],
-      "documentedFiles": [
-        "open-sse/handlers/chatCore/nonStreamingHandler.js",
-        "open-sse/handlers/chatCore/streamingHandler.js",
         "open-sse/handlers/imageProviders/index.js",
-        "open-sse/providers/capabilities.js",
-        "open-sse/providers/registry/index.js",
-        "public/providers/agnes.png",
         "src/app/api/providers/[id]/test/testUtils.js"
       ]
     },
@@ -165,11 +137,11 @@
         "tests/unit/diepxuan-default-combo.test.js"
       ],
       "documentedFiles": [
-        "src/app/(dashboard)/dashboard/combos/page.js",
-        "src/app/api/combos/[id]/route.js",
-        "src/app/api/combos/route.js",
         "src/app/api/v1/models/route.js",
-        "src/sse/handlers/chat.js"
+        "src/sse/handlers/chat.js",
+        "src/sse/handlers/fetch.js",
+        "src/sse/handlers/search.js",
+        "open-sse/services/combo.js"
       ]
     },
     {
@@ -180,14 +152,10 @@
         "tests/unit/codex-custom-tools-bridge.test.js"
       ],
       "documentedFiles": [
-        "open-sse/handlers/chatCore.js",
         "open-sse/handlers/chatCore/nonStreamingHandler.js",
         "open-sse/handlers/chatCore/sseToJsonHandler.js",
-        "open-sse/handlers/chatCore/streamingHandler.js",
-        "open-sse/translator/index.js",
-        "open-sse/translator/request/openai-responses.js",
-        "open-sse/translator/response/openai-responses.js",
-        "open-sse/utils/stream.js"
+        "open-sse/translator/formats/responsesApi.js",
+        "open-sse/translator/response/openai-responses.js"
       ]
     }
   ],

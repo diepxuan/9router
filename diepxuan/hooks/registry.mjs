@@ -8,21 +8,6 @@ export default [
     "file": "open-sse/providers/registry/index.js",
     "edits": [
       {
-        "find": "import p35 from \"./gemini.js\";\n",
-        "mode": "replace",
-        "insert": "import p35 from \"../../diepxuan/registry/gemini.js\";\n"
-      },
-      {
-        "find": "import p44 from \"./groq.js\";\n",
-        "mode": "replace",
-        "insert": "import p44 from \"../../diepxuan/registry/groq.js\";\n"
-      },
-      {
-        "find": "import p51 from \"./kilocode.js\";\n",
-        "mode": "replace",
-        "insert": "import p51 from \"../../diepxuan/registry/kilocode.js\";\n"
-      },
-      {
         "find": "import p58 from \"./minimax-cn.js\";\n",
         "mode": "replace",
         "insert": "import p58 from \"../../diepxuan/registry/minimax-cn.js\";\n"
@@ -36,21 +21,6 @@ export default [
         "find": "import p64 from \"./nvidia.js\";\n",
         "mode": "replace",
         "insert": "import p64 from \"../../diepxuan/registry/nvidia.js\";\n"
-      },
-      {
-        "find": "import p67 from \"./openai.js\";\n",
-        "mode": "replace",
-        "insert": "import p67 from \"../../diepxuan/registry/openai.js\";\n"
-      },
-      {
-        "find": "import p75 from \"./qoder.js\";\n",
-        "mode": "replace",
-        "insert": "import p75 from \"../../diepxuan/registry/qoder.js\";\n"
-      },
-      {
-        "find": "import p116 from \"./tokenrouter.js\";\n",
-        "mode": "replace",
-        "insert": "import p116 from \"../../diepxuan/registry/tokenrouter.js\";\n"
       },
       {
         "find": "import p129 from \"./agnes.js\";\n",
@@ -75,27 +45,12 @@ export default [
       {
         "find": "import { MistralExecutor } from \"./mistral.js\";\n",
         "mode": "after",
-        "insert": "import { isDiepXuanEnabled } from \"../../src/diepxuan/shared/config/flags.js\";\n// diepxuan fork-layer executors\nimport DiepxuanGroqExecutor from \"../diepxuan/executors/groq.js\";\nimport { DiepxuanDefaultExecutor } from \"../diepxuan/executors/default.js\";\n"
-      },
-      {
-        "find": "  \"mimo-free\": new MimoFreeExecutor(),\n",
-        "mode": "after",
-        "insert": "  \"groq\": new (isDiepXuanEnabled() ? DiepxuanGroqExecutor : DefaultExecutor)(),\n"
+        "insert": "import { isDiepXuanEnabled } from \"../../src/diepxuan/shared/config/flags.js\";\n// diepxuan fork-layer default executor (applies paramSupportHooks)\nimport { DiepxuanDefaultExecutor } from \"../diepxuan/executors/default.js\";\n"
       },
       {
         "find": "  if (!defaultCache.has(provider)) defaultCache.set(provider, new DefaultExecutor(provider));",
         "mode": "replace",
         "insert": "  if (!defaultCache.has(provider)) defaultCache.set(provider, isDiepXuanEnabled() ? new DiepxuanDefaultExecutor(provider) : new DefaultExecutor(provider));"
-      }
-    ]
-  },
-  {
-    "file": "open-sse/providers/capabilities.js",
-    "edits": [
-      {
-        "find": "  // glm-5.3-flash on OpenCode Go is served by a backend that rejects the z.ai\n",
-        "mode": "before",
-        "insert": "  // Groq is OpenAI-compatible → rejects Qwen/MiniMax native `thinking`/`reasoning_content` fields.\n  // Force openai reasoning_effort format for Groq-hosted reasoning models.\n  \"groq\": {\n    \"qwen/qwen3.6-27b\": { reasoning: true, thinkingFormat: \"openai\", contextWindow: 131072, maxOutput: 16384 },\n    \"minimaxai/minimax-m2.7\": { reasoning: true, thinkingFormat: \"openai\", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 48000 },\n  },\n"
       }
     ]
   },
@@ -106,31 +61,6 @@ export default [
         "find": "  sensenova: createOpenAIAdapter(\"sensenova\"),\n",
         "mode": "after",
         "insert": "  agnes: createOpenAIAdapter(\"agnes\"), // DiepXuan fork: Agnes AI image (OpenAI-compatible)\n"
-      }
-    ]
-  },
-  {
-    "file": "open-sse/utils/error.js",
-    "edits": [
-      {
-        "find": " * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number}>}",
-        "mode": "replace",
-        "insert": " * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number, body?: string, errorBody?: object|string}>}"
-      },
-      {
-        "find": "        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };",
-        "mode": "replace",
-        "insert": "        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs, body: bodyText || undefined, errorBody: undefined };"
-      },
-      {
-        "find": "  let message = \"\";\n  try {\n    const json = JSON.parse(bodyText);\n    message = json.error?.message || json.message || json.error || bodyText;\n  } catch {\n    message = bodyText;\n  }\n",
-        "mode": "replace",
-        "insert": "  let message = \"\";\n  let parsedJson = null;\n  try {\n    parsedJson = JSON.parse(bodyText);\n    message = parsedJson.error?.message || parsedJson.message || parsedJson.error || bodyText;\n  } catch {\n    message = bodyText;\n  }\n"
-      },
-      {
-        "find": "  return { statusCode: response.status, message: finalMessage };",
-        "mode": "replace",
-        "insert": "  return { statusCode: response.status, message: finalMessage, body: bodyText || undefined, errorBody: parsedJson || undefined };"
       }
     ]
   },
@@ -150,7 +80,7 @@ export default [
       {
         "find": "  serverExternalPackages: [\"better-sqlite3\", \"sql.js\", \"node:sqlite\", \"bun:sqlite\", \"open\", \"@aws-sdk/credential-providers\", \"wreq-js\", \"undici\"],\n",
         "mode": "after",
-        "insert": "  allowedDevOrigins: [\"10.0.0.122\", \"localhost\", \"9router.diepxuan.corp\", \"10.0.0.101\"],\n"
+        "insert": "  allowedDevOrigins: [\"localhost\", \"9router.diepxuan.corp\", \"10.0.0.101\"],\n"
       }
     ]
   },
