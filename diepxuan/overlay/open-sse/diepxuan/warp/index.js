@@ -75,6 +75,12 @@ const READY_TIMEOUT_MS = Number(process.env.WARP_READY_TIMEOUT_MS) > 500
 const GRACE_MS = Number(process.env.WARP_TUNNEL_GRACE_MS) > 0 ? Number(process.env.WARP_TUNNEL_GRACE_MS) : 60 * 1000;
 const DEFAULT_MAX_HOPS = Number(process.env.WARP_MAX_HOPS) > 0 ? Number(process.env.WARP_MAX_HOPS) : 12;
 const ACCOUNT_ATTEMPTS_PER_HOP = 2;
+// Pool health: when several brand-new WARP identities in a row are still
+// rejected with a limit error, the block is not per-egress (it is the upstream
+// free lane itself — client attestation, IP-range or global throttling). Stop
+// minting accounts for a cooldown window instead of burning hundreds of them.
+const LIMIT_STREAK_THRESHOLD = Number(process.env.WARP_LIMIT_STREAK) > 0 ? Number(process.env.WARP_LIMIT_STREAK) : 6;
+const COOLDOWN_MS = Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 10 * 60 * 1000;
 const WARP_REG_API = "api.cloudflareclient.com";
 const WARP_REG_PATH = "/v0a2158/reg";
 const REGISTER_TIMEOUT_MS = 25 * 1000;
@@ -119,10 +125,18 @@ const state = {
   lastEndpoint: null,
   starting: null,
   draining: [],
+  // Pool health (health/cooldown): consecutive limit rejections on fresh
+  // identities, and the point in time when hops are allowed again.
+  epochLimitCount: 0,
+  cooldownUntil: 0,
+  cooldownReason: null,
+  outcomes: { ok: 0, limited: 0, lastAt: null, lastStatus: null },
 };
 
 let endpointCursor = 0;
 let hopChain = Promise.resolve();
+let healthLoaded = false;
+let healthSaving = null;
 
 function log(tag, msg) {
   console.log(`${new Date().toISOString().slice(11, 23)} [WARP] ${tag} | ${msg}`);
@@ -838,7 +852,8 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
       state.lastError = null;
       state.lastIp = null;
       state.lastEndpoint = settled.winner.endpoint;
-      return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint };
+      const tunnel = state.tunnels.get(settled.winner.port) || null;
+      return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel };
     }
     for (const attempt of attempts) killTunnel(attempt.port);
     winners.push(attempts.map((a) => a.endpoint).join(","));
@@ -931,8 +946,10 @@ async function start() {
   if (!brought.ok) {
     throw new Error(`wireproxy tunnel not ready within ${READY_TIMEOUT_MS / 1000}s per endpoint (port ${BASE_PORT})`);
   }
+  const started = state.tunnels.get(brought.port);
+  if (!started) throw new Error("WARP tunnel exited while starting");
   state.activePort = brought.port;
-  state.tunnels.get(brought.port).epoch = state.epoch;
+  started.epoch = state.epoch;
   state.lastError = null;
   log("START", `tunnel up via ${proxyUrlForPort(brought.port)} | endpoint ${brought.endpoint}`);
 }
@@ -973,9 +990,15 @@ async function doHop() {
     }
     const brought = await bringUpOnEndpoints({ preferredPort: null });
     if (brought.ok) {
+      const tunnel = state.tunnels.get(brought.port);
+      if (!tunnel) {
+        last = { ok: false, error: "fresh tunnel exited before it could be activated" };
+        log("HOP", `attempt ${attempt}/${ACCOUNT_ATTEMPTS_PER_HOP}: ${last.error}`);
+        continue;
+      }
       const nextEpoch = state.epoch + 1;
       state.epoch = nextEpoch;
-      state.tunnels.get(brought.port).epoch = nextEpoch;
+      tunnel.epoch = nextEpoch;
       state.activePort = brought.port;
       state.lastHopAt = Date.now();
       state.lastIp = null;
@@ -1038,6 +1061,7 @@ export function getWarpEpoch() {
 }
 
 export function getStatus() {
+  loadHealth();
   const active = activeTunnel();
   return {
     enabled: true,
@@ -1058,6 +1082,14 @@ export function getStatus() {
     dataDir: getWarpDir(),
     maxHops: DEFAULT_MAX_HOPS,
     graceMs: GRACE_MS,
+    health: {
+      epochLimitCount: state.epochLimitCount,
+      limitStreakThreshold: LIMIT_STREAK_THRESHOLD,
+      cooldownUntil: state.cooldownUntil ? new Date(state.cooldownUntil).toISOString() : null,
+      cooldownRemainingMs: Math.max(0, state.cooldownUntil - Date.now()),
+      cooldownReason: state.cooldownReason,
+      outcomes: { ...state.outcomes },
+    },
   };
 }
 
@@ -1105,6 +1137,86 @@ export function evaluateHopDecision(credentials, result, hopsUsed, currentEpoch 
   return { shouldHop: true, retry: false, maxHops, reason: "limit" };
 }
 
+/** True once enough fresh identities were rejected in a row that the block is
+ *  clearly not per-egress — time to stop minting accounts for a while. */
+export function shouldTripCircuit(limitStreak, threshold = LIMIT_STREAK_THRESHOLD) {
+  return Number(limitStreak) >= Number(threshold) && Number(threshold) > 0;
+}
+
+function healthPath() {
+  return path.join(getWarpDir(), "health.json");
+}
+
+// Persist the cooldown so a restart (dev reload, deploy, crash) does not start
+// with a closed circuit and immediately mint more WARP devices against a lane
+// that is still rejecting everything.
+function loadHealth() {
+  if (healthLoaded) return;
+  healthLoaded = true;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(healthPath(), "utf8"));
+    const until = Number(parsed?.cooldownUntil) || 0;
+    if (until > Date.now()) {
+      state.cooldownUntil = until;
+      state.cooldownReason = typeof parsed.cooldownReason === "string" ? parsed.cooldownReason : null;
+    }
+    state.epochLimitCount = Number(parsed?.epochLimitCount) || 0;
+    if (parsed?.outcomes && typeof parsed.outcomes === "object") {
+      state.outcomes = {
+        ok: Number(parsed.outcomes.ok) || 0,
+        limited: Number(parsed.outcomes.limited) || 0,
+        lastAt: parsed.outcomes.lastAt || null,
+        lastStatus: parsed.outcomes.lastStatus ?? null,
+      };
+    }
+  } catch { /* no file yet */ }
+}
+
+function saveHealth() {
+  if (healthSaving) return healthSaving;
+  healthSaving = Promise.resolve().then(() => {
+    try {
+      const dir = getWarpDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(healthPath(), JSON.stringify({
+        cooldownUntil: state.cooldownUntil,
+        cooldownReason: state.cooldownReason,
+        epochLimitCount: state.epochLimitCount,
+        outcomes: state.outcomes,
+        updatedAt: new Date().toISOString(),
+      }, null, 2));
+    } catch { /* best effort */ }
+    healthSaving = null;
+  });
+  return healthSaving;
+}
+
+function recordLimitedOutcome(status, logApi) {
+  loadHealth();
+  state.outcomes.limited += 1;
+  state.outcomes.lastAt = new Date().toISOString();
+  state.outcomes.lastStatus = status ?? null;
+  state.epochLimitCount += 1;
+  if (shouldTripCircuit(state.epochLimitCount)) {
+    state.cooldownUntil = Date.now() + COOLDOWN_MS;
+    state.cooldownReason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
+    state.epochLimitCount = 0;
+    (logApi?.warn || log)("WARP", `circuit open: ${state.cooldownReason}; pausing hops for ${Math.round(COOLDOWN_MS / 1000)}s`);
+  }
+  return saveHealth();
+}
+
+function recordOkOutcome() {
+  loadHealth();
+  state.outcomes.ok += 1;
+  state.outcomes.lastAt = new Date().toISOString();
+  state.outcomes.lastStatus = 200;
+  state.epochLimitCount = 0;
+  state.cooldownUntil = 0;
+  state.cooldownReason = null;
+  return saveHealth();
+}
+
 /**
  * Chat-loop hook: rotate the WARP egress and tell the caller to retry the same
  * request. Returns "hopped" | "rotated" | false. Never throws — a failed hop
@@ -1117,15 +1229,30 @@ export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null
     (logApi?.debug || logApi?.warn || log)("WARP", `limit (${result?.status}) on ${credentials?.connectionName || "noauth"}: egress already rotated, retrying on the fresh identity`);
     return "rotated";
   }
+  // Health/cooldown: do not keep creating WARP devices while the upstream free
+  // lane rejects every fresh identity. The request fails fast with its 429.
+  loadHealth();
+  if (state.cooldownUntil > Date.now()) {
+    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - Date.now()) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
+    return false;
+  }
   try {
     const name = credentials?.connectionName || credentials?.connectionId || "noauth";
     (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}`);
     const outcome = await hop();
-    return outcome?.ok === true ? "hopped" : false;
+    if (outcome?.ok !== true) return false;
+    await recordLimitedOutcome(result?.status, logApi);
+    return "hopped";
   } catch (error) {
     (logApi?.warn || log)("WARP", `hop failed: ${String(error?.message || error)}`);
     return false;
   }
+}
+
+/** Called by the chat loop when a WARP-routed request succeeds, so the health
+ *  counters clear and a previously opened circuit closes. */
+export function noteWarpSuccess() {
+  recordOkOutcome();
 }
 
 // Compare network blocks the way openhop does: IPv6 /64, IPv4 /24.
@@ -1159,5 +1286,10 @@ export const __test__ = {
   evaluateHopDecision,
   isLimitLike,
   sameBlock,
+  shouldTripCircuit,
+  healthPath,
+  loadHealth,
+  LIMIT_STREAK_THRESHOLD,
+  COOLDOWN_MS,
   state,
 };

@@ -212,3 +212,68 @@ test("reservePorts hands out distinct slots and never collides with a live tunne
     for (const port of before) state.tunnels.set(port, { port });
   }
 });
+
+test("shouldTripCircuit opens only after enough consecutive limited identities", () => {
+  assert.equal(__test__.shouldTripCircuit(0), false);
+  assert.equal(__test__.shouldTripCircuit(__test__.LIMIT_STREAK_THRESHOLD - 1), false);
+  assert.equal(__test__.shouldTripCircuit(__test__.LIMIT_STREAK_THRESHOLD), true);
+  assert.equal(__test__.shouldTripCircuit(5, 5), true);
+  assert.equal(__test__.shouldTripCircuit(5, 0), false);
+});
+
+test("health state starts closed and a WARP success clears errors", () => {
+  const { state } = __test__;
+  const snapshot = {
+    epochLimitCount: state.epochLimitCount,
+    cooldownUntil: state.cooldownUntil,
+    cooldownReason: state.cooldownReason,
+    outcomes: { ...state.outcomes },
+  };
+  try {
+    state.epochLimitCount = 4;
+    state.cooldownUntil = Date.now() + 60_000;
+    state.cooldownReason = "test";
+    warp.noteWarpSuccess();
+    assert.equal(state.epochLimitCount, 0);
+    assert.equal(state.cooldownUntil, 0);
+    assert.equal(state.cooldownReason, null);
+    assert.equal(state.outcomes.lastStatus, 200);
+  } finally {
+    state.epochLimitCount = snapshot.epochLimitCount;
+    state.cooldownUntil = snapshot.cooldownUntil;
+    state.cooldownReason = snapshot.cooldownReason;
+    state.outcomes = snapshot.outcomes;
+  }
+});
+
+test("maybeHopRetry refuses to hop while the cooldown is active", async () => {
+  const { state } = __test__;
+  const snapshot = {
+    epochLimitCount: state.epochLimitCount,
+    cooldownUntil: state.cooldownUntil,
+    cooldownReason: state.cooldownReason,
+    outcomes: { ...state.outcomes },
+  };
+  try {
+    state.cooldownUntil = Date.now() + 60_000;
+    state.cooldownReason = "upstream still limited";
+    state.epochLimitCount = 0;
+    const credentials = {
+      connectionName: "Public",
+      providerSpecificData: {
+        connectionProxyPoolType: "warp",
+        warpAutoHop: true,
+        warpMaxHops: 12,
+        warpEpoch: 0,
+      },
+    };
+    const result = await warp.maybeHopRetry(credentials, { status: 429, error: "FreeUsageLimitError" }, 0, { warn: () => {}, debug: () => {} });
+    assert.equal(result, false);
+    assert.equal(state.epochLimitCount, 0, "cooldown short-circuits before counting");
+  } finally {
+    state.epochLimitCount = snapshot.epochLimitCount;
+    state.cooldownUntil = snapshot.cooldownUntil;
+    state.cooldownReason = snapshot.cooldownReason;
+    state.outcomes = snapshot.outcomes;
+  }
+});
