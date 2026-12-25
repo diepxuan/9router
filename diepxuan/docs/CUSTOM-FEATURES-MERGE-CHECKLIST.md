@@ -82,6 +82,17 @@ Smoke test: chạy Codex CLI qua một provider Chat, yêu cầu sửa file; con
 | CI/CD pipeline (check → inject → build app → build CLI → publish → restore) | `.github/workflows/build-and-deploy.yml` |
 | Governance files | `diepxuan/governance/*.md` |
 
+### 8. OpenCode 429 bypass — WARP egress hop
+
+| Feature | File chính |
+|---|---|
+| WARP engine: native WARP device registration, wgcf profile + wireproxy SOCKS5, blue-green tunnel, hop/cooldown/health, chọn endpoint song song | `open-sse/diepxuan/warp/index.js` |
+| Proxy pool type `warp` (autoHop, maxHops) + resolve egress + API `/api/warp/{status,hop}` | `src/lib/network/connectionProxy.js`, `src/app/api/proxy-pools/*`, `src/app/api/warp/*`, `dashboard/proxy-pools/page.js` |
+| Retry-on-429 cùng request: `chat.js` loop gọi `maybeHopRetry`, session OpenCode keyed by egress epoch | `src/sse/handlers/chat.js`, `src/sse/services/auth.js`, `open-sse/executors/opencode.js` |
+| Test | `tests/unit/warp-hop.test.mjs` |
+
+Cơ chế: OpenCode Free tính quota theo egress identity. Upstream trả 429 `FreeUsageLimitError` → pool `warp` đăng ký WARP device mới (đăng ký *qua* tunnel hiện tại vì Cloudflare chặn 1015 theo IP host), dựng wireproxy SOCKS5 ở cổng mới, chuyển active port (blue-green, cổng cũ giữ 60s cho request đang bay), tăng `warpEpoch` để OpenCode mint session mới, rồi replay đúng request đó. `maxHops` mặc định 12. Bootstrap đăng ký dùng relay pool đang có (`WARP_REGISTER_RELAY` hoặc Cloudflare/Vercel/Deno/Netlify pool).
+
 ## Kiểm tra sau rebase
 
 ```bash
@@ -104,6 +115,7 @@ Cả ba PASS mới push.
 | `tests/unit/combos-remove-models.test.js` | disable model → xoá khỏi combos |
 | `tests/unit/diepxuan-feature-flags.test.js` | `DIEPXUAN_ENABLED` / safe mode |
 | `tests/unit/freeai-provider.test.mjs` | provider `freeai` (alias `fai`), 8 model free + context window, capabilities |
+| `tests/unit/warp-hop.test.mjs` | parse profile WireGuard, build config wireproxy SOCKS5, `profileFromRegistration`, pinned sha256, quyết định hop (limit/epoch/maxHops), `sameBlock`, `reservePorts` |
 
 Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.test.js` trong `tests/`.
 
@@ -169,6 +181,15 @@ Toàn bộ custom nằm trong `diepxuan/overlay/**` (whole file) + `diepxuan/hoo
 ### 2026-12-23 — Hoàn tất xoá custom console-log (PR #85/#86)
 
 Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). Base vẫn dùng `ConsoleLogClient` của upstream.
+
+### 2026-12-26 — Bypass 429 OpenCode Free bằng WARP egress hop
+
+- Engine mới `open-sse/diepxuan/warp/index.js` (fork layer): đăng ký WARP device trực tiếp qua API Cloudflare (X25519 keypair tự sinh, `profileFromRegistration`), dựng `wireproxy` SOCKS5; không dùng `wgcf register` vì bị Cloudflare chặn 1015 theo IP host — hop đăng ký device *qua* tunnel SOCKS5 hiện tại, bootstrap qua relay pool hoặc `WARP_REGISTER_RELAY`.
+- Blue-green tunnel: 6 slot cổng (mặc định 42910-42915), hop dựng tunnel mới trên cổng khác rồi đổi active port, cổng cũ giữ 60s cho request đang bay; race tối đa 3 endpoint song song (162.159.192.1:1701/4500, .2:1701, .1:2408, 195.1:1701, engage:2408) nên mỗi hop còn ~2.5s.
+- Pool type `warp` (autoHop, maxHops mặc định 12) + API `/api/warp/status`, `/api/warp/hop`; `chat.js` retry-on-429 cùng request (`maybeHopRetry` → "hopped"/"rotated"), `open-sse/executors/opencode.js` key session theo `warpEpoch` để mint session mới sau hop; `resolveConnectionProxyConfig` trả `connectionProxyUrl` từ engine, strictProxy=true.
+- Verify live: 5 request liên tiếp `oc/deepseek-v4.1-flash-free` qua router đều 200 (request cần tới 8 hop, các request sau 1-2s); `ensureStarted` ~9s, hop ~2.5-9s.
+- Test: `tests/unit/warp-hop.test.mjs` (17 test); checker PASS 56/0.
+- Ghi chú: `WARP_REGISTER_RELAY` và `WARP_SOCKS_PORT` đọc từ env; pool `warp-egress` (`98699484-…`) đã tạo và gán cho `opencode` trong DB local.
 
 ## Ghi chú merge/rebase
 
