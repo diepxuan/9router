@@ -4,6 +4,12 @@ import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
+// Isolate the engine's data dir: health/counters are persisted to
+// <DATA_DIR>/warp/health.json, and a unit test must never clobber the cooldown
+// state of a running server.
+process.env.DATA_DIR = path.join(process.env.TMPDIR || "/tmp", `warp-hop-test-${process.pid}`);
+process.env.WARP_WIREPROXY_PATH = process.env.WARP_WIREPROXY_PATH || "";
+
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const warp = await import(pathToFileURL(path.join(ROOT, "open-sse/diepxuan/warp/index.js")).href);
 const {
