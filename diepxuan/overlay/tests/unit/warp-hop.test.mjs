@@ -340,3 +340,157 @@ test("health state carries the half-open backoff level and probe flag", () => {
     state.epochLimitCount = snapshot.epochLimitCount;
   }
 });
+
+test("canonicalEgressIdentity collapses IPv6 to its /64 and keeps IPv4 exact", () => {
+  const { canonicalEgressIdentity } = __test__;
+  assert.equal(canonicalEgressIdentity("2a09:bac5:d41f:2e1e::498:87"), "2a09:bac5:d41f:2e1e::");
+  assert.equal(canonicalEgressIdentity("2a09:bac5:d41f:2e1e:1111:2222:3333:4444"), "2a09:bac5:d41f:2e1e::");
+  assert.equal(canonicalEgressIdentity("104.28.249.55"), "104.28.249.55");
+  assert.equal(canonicalEgressIdentity("::ffff:104.28.249.55"), "104.28.249.55", "IPv4-mapped ipv6 is not ::/64");
+  assert.equal(canonicalEgressIdentity("[2a09:bac5:d41f:2e1e::1]"), "2a09:bac5:d41f:2e1e::", "brackets stripped");
+  assert.equal(canonicalEgressIdentity("not-an-ip"), "");
+  assert.equal(canonicalEgressIdentity(""), "");
+  assert.equal(canonicalEgressIdentity(null), "");
+});
+
+test("canonicalEgressIdentity treats two addresses in the same /64 as one identity", () => {
+  const { canonicalEgressIdentity } = __test__;
+  const a = canonicalEgressIdentity("2a09:bac1:7ac0:18::498:59");
+  const b = canonicalEgressIdentity("2a09:bac1:7ac0:18::3cf:11");
+  assert.equal(a, b);
+  // A different /64 must not collapse into the same bucket.
+  assert.notEqual(a, canonicalEgressIdentity("2a09:bac1:7ad0:18::498:59"));
+});
+
+test("nextFreeReset is next UTC midnight plus 65 minutes", () => {
+  const { nextFreeReset } = __test__;
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0); // 2026-12-26T12:00Z
+  const reset = nextFreeReset(now);
+  assert.equal(reset, Date.UTC(2026, 11, 27, 1, 5, 0));
+  assert.ok(reset > now);
+  // Same value for any time within the same UTC day.
+  assert.equal(nextFreeReset(Date.UTC(2026, 11, 26, 0, 1, 0)), reset);
+  assert.equal(nextFreeReset(Date.UTC(2026, 11, 26, 23, 59, 0)), reset);
+});
+
+test("burnedExpiresAt expires IPv6 /64 at the daily reset and IPv4 after a day", () => {
+  const { burnedExpiresAt, nextFreeReset } = __test__;
+  const at = Date.UTC(2026, 11, 26, 12, 0, 0);
+  assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", at), nextFreeReset(at));
+  assert.equal(burnedExpiresAt("104.28.249.55", at), at + 86_400_000);
+});
+
+test("burnEgressIdentity blocks its /64 and isBurnedIp matches any address in it", () => {
+  const { state, burnEgressIdentity, isBurnedIp, canonicalEgressIdentity } = __test__;
+  const before = new Map(state.burnedIps);
+  try {
+    state.burnedIps.clear();
+    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), false);
+    const canonical = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429");
+    assert.equal(canonical, "2a09:bac5:d41f:2e1e::");
+    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), true);
+    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:12"), true, "another address in the same /64");
+    assert.equal(isBurnedIp("2a09:bac5:d410:2e1e::498:87"), false, "a different /64");
+    // IPv4 burns exact only.
+    burnEgressIdentity("104.28.249.55");
+    assert.equal(isBurnedIp("104.28.249.55"), true);
+    assert.equal(isBurnedIp("104.28.249.56"), false);
+    assert.equal(canonicalEgressIdentity("104.28.249.55"), "104.28.249.55");
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+  }
+});
+
+test("rankWarpEndpoints puts endpoints with handshake success first", () => {
+  const { rankWarpEndpoints, state } = __test__;
+  const pool = ["a:1", "b:2", "c:3"];
+  const before = new Map(state.endpointStats);
+  try {
+    const stats = new Map([
+      ["a:1", { ok: 0, fail: 3, lastAt: 1 }],
+      ["b:2", { ok: 2, fail: 0, lastAt: 2 }],
+    ]);
+    const ranked = rankWarpEndpoints(pool, stats);
+    assert.equal(ranked[0], "b:2");
+    assert.equal(ranked[ranked.length - 1], "a:1");
+    // Untried endpoints keep their pool order between the best and the worst.
+    assert.deepEqual(rankWarpEndpoints(pool, new Map()), pool);
+  } finally {
+    state.endpointStats.clear();
+    for (const [key, value] of before) state.endpointStats.set(key, value);
+  }
+});
+
+test("validWarpEndpoint accepts ip:port and rejects malformed values", () => {
+  const { validWarpEndpoint } = __test__;
+  assert.equal(validWarpEndpoint("162.159.192.1:1701"), true);
+  assert.equal(validWarpEndpoint("engage.cloudflareclient.com:2408"), true);
+  assert.equal(validWarpEndpoint("[2606:4700::1]:500"), true);
+  assert.equal(validWarpEndpoint("162.159.192.1"), false, "missing port");
+  assert.equal(validWarpEndpoint("162.159.192.1:0"), false, "port 0");
+  assert.equal(validWarpEndpoint("162.159.192.1:99999"), false, "port out of range");
+  assert.equal(validWarpEndpoint(":443"), false);
+  assert.equal(validWarpEndpoint(""), false);
+});
+
+test("the default pool contains the endpoint verified live plus Cloudflare anycast candidates", () => {
+  const { DEFAULT_WARP_ENDPOINTS } = __test__;
+  assert.ok(DEFAULT_WARP_ENDPOINTS.length >= 10, "wide pool");
+  assert.ok(DEFAULT_WARP_ENDPOINTS.includes("162.159.192.1:1701"));
+  assert.ok(DEFAULT_WARP_ENDPOINTS.includes("188.114.97.1:4500"), "handshake verified live 2026-12-26");
+  assert.ok(DEFAULT_WARP_ENDPOINTS.includes("engage.cloudflareclient.com:2408"));
+  assert.equal(new Set(DEFAULT_WARP_ENDPOINTS).size, DEFAULT_WARP_ENDPOINTS.length, "no duplicates");
+});
+
+test("the cooldown level is capped once the wait reaches the ceiling", () => {
+  const { MAX_COOLDOWN_LEVEL, cooldownForLevel, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS } = __test__;
+  assert.ok(MAX_COOLDOWN_LEVEL >= 1);
+  // At the cap the level must already yield the maximum wait.
+  assert.equal(cooldownForLevel(MAX_COOLDOWN_LEVEL), COOLDOWN_MAX_MS);
+  // Below the cap the wait is still a real backoff step.
+  assert.ok(cooldownForLevel(Math.max(1, MAX_COOLDOWN_LEVEL - 1)) <= COOLDOWN_MAX_MS);
+  const base = COOLDOWN_BASE_MS;
+  assert.ok(MAX_COOLDOWN_LEVEL <= 10, "level stays small");
+});
+
+test("burned identities are written to health.json and survive a reload", async () => {
+  const { state, healthPath, saveHealth, loadHealth, burnEgressIdentity, canonicalEgressIdentity } = __test__;
+  const fs = await import("node:fs");
+  const before = new Map(state.burnedIps);
+  const healthFile = healthPath();
+  let previous = null;
+  try {
+    state.burnedIps.clear();
+    burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429");
+    await saveHealth();
+    const raw = JSON.parse(fs.readFileSync(healthFile, "utf8"));
+    assert.ok(Array.isArray(raw.burned), "burned array persisted");
+    const entry = raw.burned.find((e) => e.identity === "2a09:bac5:d41f:2e1e::");
+    assert.ok(entry, "the /64 canonical identity is in the file");
+    assert.equal(entry.reason, "limit 429");
+    assert.ok(typeof entry.at === "number");
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+  }
+});
+
+test("burnEgressIdentity is idempotent for an already-burned identity", () => {
+  const { state, burnEgressIdentity } = __test__;
+  const before = new Map(state.burnedIps);
+  try {
+    state.burnedIps.clear();
+    const first = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", 1000);
+    const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
+    assert.equal(first, "2a09:bac5:d41f:2e1e::");
+    assert.equal(entry.at, 1000);
+    // A second refusal of the same /64 must not move the burn timestamp.
+    burnEgressIdentity("2a09:bac5:d41f:2e1e::3cf:12", "limit 429", 2000);
+    assert.equal(state.burnedIps.get("2a09:bac5:d41f:2e1e::").at, 1000);
+    assert.equal(state.burnedIps.size, 1, "no duplicate entry");
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+  }
+});

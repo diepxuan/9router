@@ -117,7 +117,7 @@ Cả ba PASS mới push.
 | `tests/unit/combos-remove-models.test.js` | disable model → xoá khỏi combos |
 | `tests/unit/diepxuan-feature-flags.test.js` | `DIEPXUAN_ENABLED` / safe mode |
 | `tests/unit/freeai-provider.test.mjs` | provider `freeai` (alias `fai`), 8 model free + context window, capabilities |
-| `tests/unit/warp-hop.test.mjs` | parse profile WireGuard, build config wireproxy SOCKS5, `profileFromRegistration`, pinned sha256, quyết định hop (limit/epoch/maxHops), `sameBlock`, `reservePorts`, `shouldTripCircuit` + health/cooldown, `parseWireproxyProcesses` (orphan sweep) |
+| `tests/unit/warp-hop.test.mjs` | parse profile WireGuard, build config wireproxy SOCKS5, `profileFromRegistration`, pinned sha256, quyết định hop (limit/epoch/maxHops), `sameBlock`, `reservePorts`, `shouldTripCircuit` + health/cooldown, `parseWireproxyProcesses` (orphan sweep), `canonicalEgressIdentity` /64, `nextFreeReset`, `burnedExpiresAt`, burn set, `rankWarpEndpoints`, `validWarpEndpoint`, pool mặc định, `cooldownForLevel` + level cap |
 
 Chạy: `node --test tests/unit/<file>.mjs` hoặc `npx vitest run unit/<file>.test.js` trong `tests/`.
 
@@ -192,6 +192,7 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Verify live: 5 request liên tiếp `oc/deepseek-v4.1-flash-free` qua router đều 200 (request cần tới 8 hop, các request sau 1-2s); `ensureStarted` ~9s, hop ~2.5-9s.
 - Test: `tests/unit/warp-hop.test.mjs` (20 test); checker PASS 56/0.
 - Health/cooldown theo pool: `shouldTripCircuit` mở circuit sau N identity mới liên tiếp vẫn 429 (`WARP_LIMIT_STREAK` mặc định 6, `WARP_COOLDOWN_MS` mặc định 10 phút); `noteWarpSuccess()` reset khi request WARP thành công; `GET /api/warp/status` trả `health.*`.
+- Bổ sung 2026-12-26 (học từ Tazmyan/LarpCode): pool endpoint WARP 15 địa chỉ + `WARP_ENDPOINTS` override + `rankWarpEndpoints` theo `endpointStats`; burn identity IPv6 /64 (`canonicalEgressIdentity`, `nextFreeReset` = UTC midnight+65 phút, lưu `health.json` `burned[]`); readiness proof qua Cloudflare trace (`warp=on` + `ip=`) trong `bringUpOnEndpoints`/`testWarpPool`; clamp `MAX_COOLDOWN_LEVEL`.
 - Sửa 2026-12-26: cooldown 10 phút khoá cứng hop → half-open circuit: backoff mũ 60s→5 phút (`cooldownForLevel`) + `HALF_OPEN_PROBES` (mặc định 3) probe mỗi lần hết cooldown. Health thêm `cooldownLevel`, `probesUsed`, `probeBudget`.
 - Sửa 2026-12-26: wireproxy mồ côi giữ cổng slot làm hop fail (`fresh tunnel exited before it could be activated`) → `sweepOrphanWireproxies` + `reclaimPort` + race loser `token.cancelled`; winner phải còn tracked.
 - Sửa 2026-12-26: hook `noteWarpSuccess` bị inject sau `return` (code chết) → đổi anchor thành replace để chạy trước `if (result.success) return result.response;`; test unit cô lập `DATA_DIR` để không ghi đè `health.json` thật.
