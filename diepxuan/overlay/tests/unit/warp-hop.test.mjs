@@ -306,3 +306,37 @@ test("parseWireproxyProcesses tolerates empty or odd ps output", () => {
   assert.deepEqual(__test__.parseWireproxyProcesses("", prefix), []);
   assert.deepEqual(__test__.parseWireproxyProcesses("\n\nnot-a-pid line\n", prefix), []);
 });
+
+test("cooldownForLevel doubles from the base and caps at the maximum", () => {
+  const { cooldownForLevel, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS } = __test__;
+  assert.equal(cooldownForLevel(1), COOLDOWN_BASE_MS);
+  assert.equal(cooldownForLevel(2), Math.min(COOLDOWN_BASE_MS * 2, COOLDOWN_MAX_MS));
+  assert.equal(cooldownForLevel(0), COOLDOWN_BASE_MS, "level 0 behaves like a first open");
+  assert.equal(cooldownForLevel(99), COOLDOWN_MAX_MS, "never exceeds the cap");
+  assert.equal(cooldownForLevel(3, 1000, 5000), 4000);
+  assert.equal(cooldownForLevel(4, 1000, 5000), 5000);
+});
+
+test("health state carries the half-open backoff level and probe flag", () => {
+  const { state } = __test__;
+  const snapshot = {
+    cooldownLevel: state.cooldownLevel,
+    probesUsed: state.probesUsed,
+    cooldownUntil: state.cooldownUntil,
+    cooldownReason: state.cooldownReason,
+    epochLimitCount: state.epochLimitCount,
+  };
+  try {
+    state.cooldownLevel = 3;
+    state.probesUsed = 3;
+    warp.noteWarpSuccess();
+    assert.equal(state.cooldownLevel, 0, "a success resets the backoff");
+    assert.equal(state.probesUsed, 0);
+  } finally {
+    state.cooldownLevel = snapshot.cooldownLevel;
+    state.probesUsed = snapshot.probesUsed;
+    state.cooldownUntil = snapshot.cooldownUntil;
+    state.cooldownReason = snapshot.cooldownReason;
+    state.epochLimitCount = snapshot.epochLimitCount;
+  }
+});

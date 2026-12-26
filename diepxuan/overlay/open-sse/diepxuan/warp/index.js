@@ -80,7 +80,18 @@ const ACCOUNT_ATTEMPTS_PER_HOP = 2;
 // free lane itself — client attestation, IP-range or global throttling). Stop
 // minting accounts for a cooldown window instead of burning hundreds of them.
 const LIMIT_STREAK_THRESHOLD = Number(process.env.WARP_LIMIT_STREAK) > 0 ? Number(process.env.WARP_LIMIT_STREAK) : 6;
-const COOLDOWN_MS = Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 10 * 60 * 1000;
+// Half-open circuit: the upstream free lane re-opens in short windows (observed
+// 2-11 minutes). A fixed 10-minute lockout plus a 6-identity streak per cycle
+// misses those windows, so the pause starts short and doubles, and once it
+// expires we spend exactly ONE fresh identity as a probe instead of six.
+const COOLDOWN_BASE_MS = Number(process.env.WARP_COOLDOWN_BASE_MS) > 0 ? Number(process.env.WARP_COOLDOWN_BASE_MS) : 60 * 1000;
+const COOLDOWN_MAX_MS = Number(process.env.WARP_COOLDOWN_MAX_MS) > 0
+  ? Number(process.env.WARP_COOLDOWN_MAX_MS)
+  : (Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 5 * 60 * 1000);
+// A fresh WARP identity only has ~1-in-3 odds of hitting an open free lane, so a
+// half-open window spends a small budget of probes (not the full 6-identity
+// streak) before the circuit opens again.
+const HALF_OPEN_PROBES = Number(process.env.WARP_PROBE_COUNT) > 0 ? Number(process.env.WARP_PROBE_COUNT) : 3;
 const WARP_REG_API = "api.cloudflareclient.com";
 const WARP_REG_PATH = "/v0a2158/reg";
 const REGISTER_TIMEOUT_MS = 25 * 1000;
@@ -130,6 +141,8 @@ const state = {
   epochLimitCount: 0,
   cooldownUntil: 0,
   cooldownReason: null,
+  cooldownLevel: 0,
+  probesUsed: 0,
   outcomes: { ok: 0, limited: 0, lastAt: null, lastStatus: null },
 };
 
@@ -1184,6 +1197,11 @@ export function getStatus() {
     health: {
       epochLimitCount: state.epochLimitCount,
       limitStreakThreshold: LIMIT_STREAK_THRESHOLD,
+      cooldownLevel: state.cooldownLevel,
+      probesUsed: state.probesUsed,
+      probeBudget: HALF_OPEN_PROBES,
+      cooldownBaseMs: COOLDOWN_BASE_MS,
+      cooldownMaxMs: COOLDOWN_MAX_MS,
       cooldownUntil: state.cooldownUntil ? new Date(state.cooldownUntil).toISOString() : null,
       cooldownRemainingMs: Math.max(0, state.cooldownUntil - Date.now()),
       cooldownReason: state.cooldownReason,
@@ -1242,6 +1260,13 @@ export function shouldTripCircuit(limitStreak, threshold = LIMIT_STREAK_THRESHOL
   return Number(limitStreak) >= Number(threshold) && Number(threshold) > 0;
 }
 
+/** Exponential backoff for the open circuit: level 1 = base, then doubling,
+ *  capped at the configured maximum (10 minutes by default). */
+export function cooldownForLevel(level, base = COOLDOWN_BASE_MS, max = COOLDOWN_MAX_MS) {
+  const n = Math.max(1, Number(level) || 1);
+  return Math.min(base * Math.pow(2, n - 1), max);
+}
+
 function healthPath() {
   return path.join(getWarpDir(), "health.json");
 }
@@ -1255,10 +1280,12 @@ function loadHealth() {
   try {
     const parsed = JSON.parse(fs.readFileSync(healthPath(), "utf8"));
     const until = Number(parsed?.cooldownUntil) || 0;
-    if (until > Date.now()) {
+    if (until > 0) {
       state.cooldownUntil = until;
       state.cooldownReason = typeof parsed.cooldownReason === "string" ? parsed.cooldownReason : null;
     }
+    state.cooldownLevel = Number(parsed?.cooldownLevel) || 0;
+    state.probesUsed = Number(parsed?.probesUsed) || 0;
     state.epochLimitCount = Number(parsed?.epochLimitCount) || 0;
     if (parsed?.outcomes && typeof parsed.outcomes === "object") {
       state.outcomes = {
@@ -1280,6 +1307,8 @@ function saveHealth() {
       fs.writeFileSync(healthPath(), JSON.stringify({
         cooldownUntil: state.cooldownUntil,
         cooldownReason: state.cooldownReason,
+        cooldownLevel: state.cooldownLevel,
+        probesUsed: state.probesUsed,
         epochLimitCount: state.epochLimitCount,
         outcomes: state.outcomes,
         updatedAt: new Date().toISOString(),
@@ -1290,17 +1319,32 @@ function saveHealth() {
   return healthSaving;
 }
 
-function recordLimitedOutcome(status, logApi) {
+function openCircuit(logApi, reason) {
+  state.cooldownLevel = Math.max(1, state.cooldownLevel + 1);
+  const wait = cooldownForLevel(state.cooldownLevel);
+  state.cooldownUntil = Date.now() + wait;
+  state.cooldownReason = reason;
+  state.probesUsed = 0;
+  (logApi?.warn || log)("WARP", `circuit open: ${reason}; pausing hops for ${Math.round(wait / 1000)}s (backoff level ${state.cooldownLevel})`);
+}
+
+function recordLimitedOutcome(status, logApi, { probe = false } = {}) {
   loadHealth();
   state.outcomes.limited += 1;
   state.outcomes.lastAt = new Date().toISOString();
   state.outcomes.lastStatus = status ?? null;
+  if (probe) {
+    // Half-open probe: one fresh identity still rejected — re-open the circuit
+    // straight away with the next backoff level instead of burning a streak.
+    state.epochLimitCount = 0;
+    openCircuit(logApi, `probe identity still limited (${status})`);
+    return saveHealth();
+  }
   state.epochLimitCount += 1;
   if (shouldTripCircuit(state.epochLimitCount)) {
-    state.cooldownUntil = Date.now() + COOLDOWN_MS;
-    state.cooldownReason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
+    const reason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
     state.epochLimitCount = 0;
-    (logApi?.warn || log)("WARP", `circuit open: ${state.cooldownReason}; pausing hops for ${Math.round(COOLDOWN_MS / 1000)}s`);
+    openCircuit(logApi, reason);
   }
   return saveHealth();
 }
@@ -1313,6 +1357,8 @@ function recordOkOutcome() {
   state.epochLimitCount = 0;
   state.cooldownUntil = 0;
   state.cooldownReason = null;
+  state.cooldownLevel = 0;
+  state.probesUsed = 0;
   return saveHealth();
 }
 
@@ -1331,15 +1377,30 @@ export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null
   // Health/cooldown: do not keep creating WARP devices while the upstream free
   // lane rejects every fresh identity. The request fails fast with its 429.
   loadHealth();
-  if (state.cooldownUntil > Date.now()) {
-    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - Date.now()) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
+  const now = Date.now();
+  if (state.cooldownUntil > now) {
+    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - now) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
+    return false;
+  }
+  // Cooldown expired → half-open: spend exactly ONE fresh identity as a probe.
+  // If that probe is rejected too, re-open with the next backoff level instead
+  // of burning the whole streak again.
+  const halfOpen = state.cooldownUntil > 0;
+  if (halfOpen && state.probesUsed >= HALF_OPEN_PROBES) {
+    (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
+    await recordLimitedOutcome(result?.status, logApi, { probe: true });
     return false;
   }
   try {
     const name = credentials?.connectionName || credentials?.connectionId || "noauth";
-    (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}`);
+    const probeLabel = halfOpen ? ` (half-open probe ${state.probesUsed + 1}/${HALF_OPEN_PROBES})` : "";
+    (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}${probeLabel}`);
     const outcome = await hop();
     if (outcome?.ok !== true) return false;
+    if (halfOpen) {
+      state.probesUsed += 1;
+      await saveHealth();
+    }
     await recordLimitedOutcome(result?.status, logApi);
     return "hopped";
   } catch (error) {
@@ -1387,9 +1448,12 @@ export const __test__ = {
   isLimitLike,
   sameBlock,
   shouldTripCircuit,
+  cooldownForLevel,
+  COOLDOWN_BASE_MS,
+  COOLDOWN_MAX_MS,
+  HALF_OPEN_PROBES,
   healthPath,
   loadHealth,
   LIMIT_STREAK_THRESHOLD,
-  COOLDOWN_MS,
   state,
 };
