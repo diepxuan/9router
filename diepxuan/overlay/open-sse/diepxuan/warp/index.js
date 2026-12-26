@@ -1,0 +1,1295 @@
+// DiepXuan fork — OpenCode free-tier 429 bypass via Cloudflare WARP egress hop.
+//
+// OpenCode Free meters its free lane per egress identity: a burned IP/session
+// returns HTTP 429 FreeUsageLimitError (retry-after ~3600-4400s), while the same
+// request over a fresh WARP /64 succeeds. This module owns userspace WARP
+// tunnels (Cloudflare WARP device registered over its public API + wireproxy
+// exposing a SOCKS5 port), rotates to a brand-new WARP account on demand (a
+// "hop"), and exposes a stable local `socks5://127.0.0.1:<port>` proxy URL for
+// the existing proxy-pool plumbing.
+//
+// Why SOCKS5 and not the wireproxy HTTP proxy: opencode.ai returned 429 through
+// wireproxy's `[http]` listener while the very same tunnel via `[Socks5]`
+// returned 200; wreq-js (the TLS-impersonating client OpenCode requests use)
+// tunnels SOCKS5 correctly.
+//
+// Registration note: Cloudflare rate-limits WARP device registration per
+// source IP (error code 1015). Executing `wgcf register` from the host IP is
+// therefore refused, often for hours, while registering *through an already
+// running WARP tunnel* (or a Cloudflare relay) answers 200. So hops register
+// the next device through the current tunnel's SOCKS5 port; a cold start
+// bootstraps directly, then through `WARP_REGISTER_RELAY` if configured.
+//
+// Blue-green tunnels: a hop brings the new identity up on a DIFFERENT localhost
+// port, switches the active port, and keeps the previous tunnel alive for a
+// grace period so requests already routed through it finish instead of dying
+// with a SOCKS error. The changing port also means the TLS client's session
+// cache (keyed by proxy URL) never reuses a socket pinned to the old tunnel.
+//
+// No system WARP client, no /dev/net/tun: everything runs in userspace as
+// child wireproxy processes, so it works on a VPS/container and on hosts
+// without IPv6.
+
+import { spawn, execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import tls from "node:tls";
+import zlib from "node:zlib";
+
+// Same candidate order as open-sse/utils/writableDataDir.js (DATA_DIR first,
+// then ~/.9router, then tmpdir). Kept local so this module can be imported
+// from the overlay tree without the rest of the base source present.
+let cachedDataDir = null;
+function getWritableDataDir() {
+  if (cachedDataDir) return cachedDataDir;
+  const candidates = [
+    process.env.DATA_DIR,
+    path.join(os.homedir(), ".9router"),
+    path.join(os.tmpdir(), "9router"),
+  ].filter(Boolean);
+  for (const base of candidates) {
+    try {
+      fs.mkdirSync(base, { recursive: true });
+      fs.accessSync(base, fs.constants.W_OK);
+      cachedDataDir = base;
+      return base;
+    } catch { /* try the next candidate */ }
+  }
+  cachedDataDir = process.cwd();
+  return cachedDataDir;
+}
+
+const BASE_PORT = Number(process.env.WARP_SOCKS_PORT) > 0 ? Number(process.env.WARP_SOCKS_PORT) : 42910;
+// Six slots: active + still-draining tunnels + room to race several WARP
+// endpoints in parallel and keep only the first that completes a handshake.
+const PORTS = [BASE_PORT, BASE_PORT + 1, BASE_PORT + 2, BASE_PORT + 3, BASE_PORT + 4, BASE_PORT + 5];
+const RACE_WIDTH = 3;
+const READY_TIMEOUT_MS = Number(process.env.WARP_READY_TIMEOUT_MS) > 500
+  ? Number(process.env.WARP_READY_TIMEOUT_MS)
+  : 3000;
+const GRACE_MS = Number(process.env.WARP_TUNNEL_GRACE_MS) > 0 ? Number(process.env.WARP_TUNNEL_GRACE_MS) : 60 * 1000;
+const DEFAULT_MAX_HOPS = Number(process.env.WARP_MAX_HOPS) > 0 ? Number(process.env.WARP_MAX_HOPS) : 12;
+const ACCOUNT_ATTEMPTS_PER_HOP = 2;
+// Pool health: when several brand-new WARP identities in a row are still
+// rejected with a limit error, the block is not per-egress (it is the upstream
+// free lane itself — client attestation, IP-range or global throttling). Stop
+// minting accounts for a cooldown window instead of burning hundreds of them.
+const LIMIT_STREAK_THRESHOLD = Number(process.env.WARP_LIMIT_STREAK) > 0 ? Number(process.env.WARP_LIMIT_STREAK) : 6;
+const COOLDOWN_MS = Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 10 * 60 * 1000;
+const WARP_REG_API = "api.cloudflareclient.com";
+const WARP_REG_PATH = "/v0a2158/reg";
+const REGISTER_TIMEOUT_MS = 25 * 1000;
+
+// Reachable WARP endpoints, verified live from this host (2026-12-26). The
+// endpoint handed out by registration (engage.cloudflareclient.com:2408)
+// intermittently fails the WireGuard handshake from this network, so attempts
+// rotate through verified IP:port pairs.
+export const WARP_ENDPOINTS = [
+  "162.159.192.1:1701",
+  "162.159.192.1:4500",
+  "162.159.192.2:1701",
+  "162.159.192.1:2408",
+  "162.159.195.1:1701",
+  "engage.cloudflareclient.com:2408",
+];
+
+// Pinned binary (sha256 from the upstream release checksums.txt). Downloaded
+// once into <DATA_DIR>/warp/bin; env override stays available for air-gapped
+// installs.
+const BINARIES = {
+  wireproxy: {
+    version: "1.1.3",
+    assets: {
+      "linux-x64": { url: "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz", sha256: "e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c", archive: true },
+      "linux-arm64": { url: "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_arm64.tar.gz", sha256: "370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6", archive: true },
+      "darwin-x64": { url: "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_amd64.tar.gz", sha256: "5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd", archive: true },
+      "darwin-arm64": { url: "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_arm64.tar.gz", sha256: "28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5", archive: true },
+    },
+  },
+};
+
+// In-memory state (like connectionProxy's rotation state, resets on restart).
+// tunnels: port → { child, endpoint, epoch, startedAt, retiring? }
+const state = {
+  tunnels: new Map(),
+  activePort: null,
+  epoch: 0,
+  lastHopAt: 0,
+  lastIp: null,
+  lastError: null,
+  lastEndpoint: null,
+  starting: null,
+  draining: [],
+  // Pool health (health/cooldown): consecutive limit rejections on fresh
+  // identities, and the point in time when hops are allowed again.
+  epochLimitCount: 0,
+  cooldownUntil: 0,
+  cooldownReason: null,
+  outcomes: { ok: 0, limited: 0, lastAt: null, lastStatus: null },
+};
+
+let endpointCursor = 0;
+let hopChain = Promise.resolve();
+let healthLoaded = false;
+let healthSaving = null;
+
+function log(tag, msg) {
+  console.log(`${new Date().toISOString().slice(11, 23)} [WARP] ${tag} | ${msg}`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function binName(name) {
+  return process.platform === "win32" ? `${name}.exe` : name;
+}
+
+function getWarpDir() {
+  return path.join(getWritableDataDir(), "warp");
+}
+function getBinDir() {
+  return path.join(getWarpDir(), "bin");
+}
+function accountPath() {
+  return path.join(getWarpDir(), "account.json");
+}
+function accountBackupPath() {
+  return path.join(getWarpDir(), "account.backup.json");
+}
+function profilePath() {
+  return path.join(getWarpDir(), "wgcf-profile.conf");
+}
+function wireproxyConfPath(port) {
+  return path.join(getWarpDir(), `wireproxy-${port}.conf`);
+}
+function activeTunnel() {
+  return state.activePort ? state.tunnels.get(state.activePort) || null : null;
+}
+function proxyUrlForPort(port) {
+  return `socks5://127.0.0.1:${port}`;
+}
+
+function platformKey() {
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  return `${process.platform}-${arch}`;
+}
+
+function sha256(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function downloadBuffer(url, timeoutMs = 120000, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { timeout: timeoutMs }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location && redirects > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        resolve(downloadBuffer(next, timeoutMs, redirects - 1));
+        return;
+      }
+      if (status !== 200) {
+        res.resume();
+        reject(new Error(`HTTP ${status} for ${url}`));
+        return;
+      }
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve(Buffer.concat(chunks)));
+      res.on("error", reject);
+    });
+    req.on("timeout", () => {
+      req.destroy(new Error("download timeout"));
+    });
+    req.on("error", reject);
+  });
+}
+
+// Minimal tar reader for wireproxy's .tar.gz asset: find the `wireproxy`
+// entry and return its bytes. Avoids shelling out to `tar`.
+function extractFromTarGz(tarGz, entryName) {
+  const tar = zlib.gunzipSync(tarGz);
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) break;
+    const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const size = parseInt(header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
+    const dataStart = offset + 512;
+    if (name === entryName || name.endsWith(`/${entryName}`)) {
+      return tar.subarray(dataStart, dataStart + size);
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512;
+  }
+  throw new Error(`entry ${entryName} not found in archive`);
+}
+
+async function provisionBinary(name) {
+  const spec = BINARIES[name];
+  const key = platformKey();
+  const asset = spec?.assets?.[key];
+  if (!asset) {
+    throw new Error(`no pinned ${name} binary for ${key}; set WARP_${name.toUpperCase()}_PATH`);
+  }
+  const binDir = getBinDir();
+  fs.mkdirSync(binDir, { recursive: true });
+  const dest = path.join(binDir, binName(name));
+  const tmp = `${dest}.download`;
+  log("BIN", `downloading ${name} v${spec.version} (${key})`);
+  const body = await downloadBuffer(asset.url);
+  const actual = sha256(body);
+  if (actual !== asset.sha256) {
+    throw new Error(`${name} checksum mismatch (expected ${asset.sha256}, got ${actual})`);
+  }
+  const binary = asset.archive ? extractFromTarGz(body, name) : body;
+  fs.writeFileSync(tmp, binary);
+  fs.chmodSync(tmp, 0o755);
+  fs.renameSync(tmp, dest);
+  return dest;
+}
+
+async function ensureBin(name) {
+  const override = String(process.env[`WARP_${name.toUpperCase()}_PATH`] || "").trim();
+  if (override) {
+    if (fs.existsSync(override)) return override;
+    throw new Error(`WARP_${name.toUpperCase()}_PATH points to a missing file: ${override}`);
+  }
+  const existing = path.join(getBinDir(), binName(name));
+  if (fs.existsSync(existing)) return existing;
+  if (process.platform === "win32") {
+    throw new Error(`${binName(name)} not found; set WARP_${name.toUpperCase()}_PATH`);
+  }
+  return await provisionBinary(name);
+}
+
+// ─── WireGuard profile / wireproxy config ─────────────────────────────────
+
+export function parseWireguardProfile(profileText) {
+  const sections = {};
+  let current = null;
+  for (const rawLine of String(profileText || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const header = line.match(/^\[([A-Za-z]+)\]$/);
+    if (header) {
+      current = header[1];
+      sections[current] = sections[current] || {};
+      continue;
+    }
+    if (!current) continue;
+    const kv = line.match(/^([A-Za-z]+)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const prev = sections[current][kv[1]];
+    sections[current][kv[1]] = prev ? `${prev}, ${kv[2].trim()}` : kv[2].trim();
+  }
+  const iface = sections.Interface || {};
+  const peer = sections.Peer || {};
+  const out = {
+    address: iface.Address || "",
+    privateKey: iface.PrivateKey || "",
+    dns: iface.DNS || "1.1.1.1, 1.0.0.1",
+    mtu: iface.MTU || "1280",
+    publicKey: peer.PublicKey || "",
+    endpoint: peer.Endpoint || "",
+  };
+  if (!out.address || !out.privateKey || !out.publicKey) {
+    throw new Error("wireguard profile is missing Interface.Address/PrivateKey or Peer.PublicKey");
+  }
+  return out;
+}
+
+export function buildWireproxyConfig(profileText, { port = BASE_PORT, endpoint = WARP_ENDPOINTS[0] } = {}) {
+  const p = parseWireguardProfile(profileText);
+  return [
+    "[Interface]",
+    `Address = ${p.address}`,
+    `PrivateKey = ${p.privateKey}`,
+    `DNS = ${p.dns}`,
+    `MTU = ${p.mtu}`,
+    "",
+    "[Peer]",
+    `PublicKey = ${p.publicKey}`,
+    `Endpoint = ${endpoint}`,
+    "AllowedIPs = 0.0.0.0/0, ::/0",
+    "PersistentKeepalive = 25",
+    "",
+    "[Socks5]",
+    `BindAddress = 127.0.0.1:${port}`,
+    "",
+  ].join("\n");
+}
+
+export function generateX25519Keypair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("x25519");
+  return {
+    publicKey: publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64"),
+    privateKey: privateKey.export({ type: "pkcs8", format: "der" }).subarray(-32).toString("base64"),
+  };
+}
+
+/**
+ * Convert a Cloudflare WARP registration response into a WireGuard profile.
+ * Pure: no I/O, so it is unit-testable against a captured response.
+ */
+export function profileFromRegistration(registration, privateKey) {
+  const peer = registration?.config?.peers?.[0];
+  const addresses = registration?.config?.interface?.addresses || {};
+  const peerKey = peer?.public_key;
+  const v4 = addresses.v4;
+  const v6 = addresses.v6;
+  if (!peerKey || !v4 || !v6) {
+    throw new Error("WARP registration response is missing peer public key or interface addresses");
+  }
+  if (!privateKey) throw new Error("WARP registration needs the account private key");
+  const endpoint = peer?.endpoint?.host || "engage.cloudflareclient.com:2408";
+  const profile = [
+    "[Interface]",
+    `PrivateKey = ${privateKey}`,
+    `Address = ${v4}/32, ${v6}/128`,
+    "DNS = 1.1.1.1, 1.0.0.1",
+    "MTU = 1280",
+    "",
+    "[Peer]",
+    `PublicKey = ${peerKey}`,
+    "AllowedIPs = 0.0.0.0/0, ::/0",
+    `Endpoint = ${endpoint}`,
+    "PersistentKeepalive = 25",
+    "",
+  ].join("\n");
+  return {
+    profile,
+    endpoint,
+    account: {
+      privateKey,
+      publicKey: registration?.key || null,
+      peerPublicKey: peerKey,
+      addressV4: v4,
+      addressV6: v6,
+      endpoint,
+      license: registration?.account?.license || null,
+      deviceId: registration?.id || null,
+      createdAt: new Date().toISOString(),
+    },
+  };
+}
+
+// ─── SOCKS5 readiness probe (no external tools) ───────────────────────────
+
+export function socksProbe({ port = BASE_PORT, host = "www.cloudflare.com", targetPort = 443, timeoutMs = 1500 } = {}) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let stage = 0;
+    let buffer = Buffer.alloc(0);
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.on("error", () => finish(false));
+    socket.on("close", () => finish(false));
+    socket.on("connect", () => {
+      stage = 1;
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+    const hostBuf = Buffer.from(host, "utf8");
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === 1 && buffer.length >= 2) {
+        if (buffer[0] !== 0x05 || buffer[1] !== 0x00) return finish(false);
+        buffer = buffer.subarray(2);
+        const req = Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+          hostBuf,
+          Buffer.from([targetPort >> 8, targetPort & 0xff]),
+        ]);
+        stage = 2;
+        socket.write(req);
+      }
+      if (stage === 2 && buffer.length >= 4) {
+        // Reply: VER REP RSV ATYP ... — REP 0 = succeeded, tunnel is live.
+        finish(buffer[0] === 0x05 && buffer[1] === 0x00);
+      }
+    });
+  });
+}
+
+// ─── HTTPS over SOCKS5 (used to register the next device through the tunnel)
+
+function decodeChunked(buffer) {
+  const out = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const lineEnd = buffer.indexOf("\r\n", offset);
+    if (lineEnd === -1) break;
+    const size = parseInt(buffer.subarray(offset, lineEnd).toString("ascii").trim(), 16);
+    if (!Number.isFinite(size) || size === 0) break;
+    const start = lineEnd + 2;
+    out.push(buffer.subarray(start, start + size));
+    offset = start + size + 2;
+  }
+  return Buffer.concat(out);
+}
+
+function parseHttpResponse(buffer) {
+  const sep = buffer.indexOf("\r\n\r\n");
+  if (sep === -1) throw new Error("incomplete HTTP response");
+  const head = buffer.subarray(0, sep).toString("latin1");
+  let body = buffer.subarray(sep + 4);
+  const lines = head.split("\r\n");
+  const status = Number((lines[0].match(/^HTTP\/1\.[01] (\d{3})/) || [])[1] || 0);
+  const headers = {};
+  for (const line of lines.slice(1)) {
+    const i = line.indexOf(":");
+    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  if (String(headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+    body = decodeChunked(body);
+  }
+  return { status, headers, body };
+}
+
+/**
+ * POST the WARP registration payload through a SOCKS5 proxy using node's own
+ * TLS stack (no shelling out to curl). Resolves to { status, body }.
+ */
+export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPath = WARP_REG_PATH, headers = {}, body = "", timeoutMs = REGISTER_TIMEOUT_MS }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.destroy(); } catch { /* ignore */ }
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error("registration request timed out")), timeoutMs);
+    let socket;
+    let tlsSocket;
+    let stage = 0;
+    let s5buf = Buffer.alloc(0);
+    const chunks = [];
+
+    socket = net.connect({ host: "127.0.0.1", port: socksPort });
+    socket.on("error", (e) => finish(reject, e));
+    socket.on("close", () => {
+      if (!settled && stage === 4) finish(reject, new Error("connection closed before response completed"));
+    });
+    socket.on("connect", () => {
+      stage = 1;
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+
+    const hostBuf = Buffer.from(host, "utf8");
+    socket.on("data", (chunk) => {
+      if (stage === 4) return;
+      s5buf = Buffer.concat([s5buf, chunk]);
+      if (stage === 1 && s5buf.length >= 2) {
+        if (s5buf[0] !== 0x05 || s5buf[1] !== 0x00) return finish(reject, new Error("SOCKS5 auth rejected"));
+        s5buf = s5buf.subarray(2);
+        const req = Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+          hostBuf,
+          Buffer.from([443 >> 8, 443 & 0xff]),
+        ]);
+        stage = 2;
+        socket.write(req);
+      }
+      if (stage === 2 && s5buf.length >= 4) {
+        if (s5buf[0] !== 0x05) return finish(reject, new Error("bad SOCKS5 reply version"));
+        if (s5buf[1] !== 0x00) return finish(reject, new Error(`SOCKS5 connect failed (rep ${s5buf[1]})`));
+        const atyp = s5buf[3];
+        const addrLen = atyp === 0x01 ? 4 : atyp === 0x04 ? 16 : 1 + s5buf[4];
+        const total = 4 + addrLen + 2;
+        if (s5buf.length < total) return;
+        s5buf = s5buf.subarray(total);
+        stage = 3;
+        startTls();
+      }
+    });
+    const startTls = () => {
+      tlsSocket = tls.connect({
+        socket,
+        servername: host,
+        ALPNProtocols: ["http/1.1"],
+        rejectUnauthorized: true,
+      }, () => {
+        stage = 4;
+        const bodyBuf = Buffer.from(body, "utf8");
+        const head = [
+          `POST ${reqPath} HTTP/1.1`,
+          `Host: ${host}`,
+          "Content-Type: application/json",
+          `Content-Length: ${bodyBuf.length}`,
+          "User-Agent: okhttp/3.12.1",
+          "CF-Client-Version: a-6.11-2223",
+          "Accept: application/json",
+          ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+          "Connection: close",
+          "",
+          "",
+        ].join("\r\n");
+        tlsSocket.write(head);
+        tlsSocket.write(bodyBuf);
+      });
+      tlsSocket.on("data", (d) => chunks.push(d));
+      tlsSocket.on("end", () => {
+        try {
+          finish(resolve, parseHttpResponse(Buffer.concat(chunks)));
+        } catch (e) { finish(reject, e); }
+      });
+      tlsSocket.on("error", (e) => finish(reject, e));
+    };
+  });
+}
+
+// ─── Account registration ─────────────────────────────────────────────────
+
+function buildRegisterPayload(publicKey) {
+  return JSON.stringify({
+    key: publicKey,
+    install_id: "",
+    fcm_token: "",
+    tos: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+    model: "PC",
+    type: "Linux",
+    locale: "en_US",
+  });
+}
+
+function registerDirect(publicKey) {
+  return new Promise((resolve, reject) => {
+    const body = buildRegisterPayload(publicKey);
+    const req = https.request({
+      host: WARP_REG_API,
+      path: WARP_REG_PATH,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "User-Agent": "okhttp/3.12.1",
+        "CF-Client-Version": "a-6.11-2223",
+        Accept: "application/json",
+      },
+      timeout: REGISTER_TIMEOUT_MS,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (d) => chunks.push(d));
+      res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("timeout", () => req.destroy(new Error("registration timeout")));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+function registerViaRelay(relayUrl, publicKey) {
+  return new Promise((resolve, reject) => {
+    const body = buildRegisterPayload(publicKey);
+    const url = new URL(relayUrl);
+    const transport = url.protocol === "https:" ? https : http;
+    const req = transport.request({
+      host: url.hostname,
+      port: url.port || (url.protocol === "https:" ? 443 : 80),
+      path: url.pathname || "/",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "x-relay-target": `https://${WARP_REG_API}`,
+        "x-relay-path": WARP_REG_PATH,
+      },
+      timeout: REGISTER_TIMEOUT_MS,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (d) => chunks.push(d));
+      res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("timeout", () => req.destroy(new Error("relay registration timeout")));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+// node:http is only needed for plain-http relay URLs.
+async function registerDevice(publicKey, via) {
+  let res;
+  if (via?.type === "socks") {
+    res = await httpsPostViaSocks5({ socksPort: via.port, body: buildRegisterPayload(publicKey) });
+  } else if (via?.type === "relay") {
+    res = await registerViaRelay(via.url, publicKey);
+  } else {
+    res = await registerDirect(publicKey);
+  }
+  let parsed = null;
+  try { parsed = JSON.parse(res.body); } catch { /* keep null */ }
+  if (res.status !== 200 || !parsed?.config) {
+    const detail = parsed?.errors?.[0]?.message || String(res.body || "").trim().slice(0, 160);
+    return { ok: false, status: res.status, error: `WARP registration ${res.status}: ${detail}` };
+  }
+  return { ok: true, registration: parsed };
+}
+
+function saveAccount(account) {
+  const dir = getWarpDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const current = accountPath();
+  if (fs.existsSync(current)) {
+    try { fs.copyFileSync(current, accountBackupPath()); } catch { /* ignore */ }
+  }
+  fs.writeFileSync(current, JSON.stringify(account, null, 2));
+}
+
+function loadAccount() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(accountPath(), "utf8"));
+    return parsed?.privateKey && parsed?.peerPublicKey && parsed?.addressV4 && parsed?.addressV6 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Register a fresh WARP device and persist its WireGuard profile.
+ * `via` selects the path: { type: "socks", port } through a running tunnel,
+ * { type: "relay", url } through a Cloudflare relay, or direct.
+ */
+export async function registerFreshAccount(via = { type: "direct" }) {
+  const { publicKey, privateKey } = generateX25519Keypair();
+  const result = await registerDevice(publicKey, via);
+  if (!result.ok) return result;
+  let built;
+  try {
+    built = profileFromRegistration(result.registration, privateKey);
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+  fs.mkdirSync(getWarpDir(), { recursive: true });
+  fs.writeFileSync(profilePath(), built.profile);
+  saveAccount(built.account);
+  return { ok: true, account: built.account, via: via?.type || "direct" };
+}
+
+// ─── Tunnel lifecycle ─────────────────────────────────────────────────────
+
+function killStaleWireproxy() {
+  return new Promise((resolve) => {
+    const dir = getWarpDir();
+    if (/['";`$]/.test(dir)) { resolve(); return; }
+    try {
+      // Matches wireproxy-<port>.conf for every slot.
+      execFile("pkill", ["-f", path.join(dir, "wireproxy")], () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function killTunnel(port) {
+  const tunnel = state.tunnels.get(port);
+  if (!tunnel) return;
+  state.tunnels.delete(port);
+  if (tunnel.retireTimer) clearTimeout(tunnel.retireTimer);
+  try { tunnel.child?.kill("SIGKILL"); } catch { /* ignore */ }
+  if (state.activePort === port) state.activePort = null;
+  state.draining = state.draining.filter((p) => p !== port);
+}
+
+function killAllTunnels() {
+  for (const port of [...state.tunnels.keys()]) killTunnel(port);
+  state.activePort = null;
+  state.draining = [];
+}
+
+function retireTunnel(port, graceMs = GRACE_MS) {
+  const tunnel = state.tunnels.get(port);
+  if (!tunnel) return;
+  if (state.draining.includes(port)) return;
+  state.draining.push(port);
+  tunnel.retiring = true;
+  tunnel.retireTimer = setTimeout(() => killTunnel(port), graceMs);
+  if (tunnel.retireTimer.unref) tunnel.retireTimer.unref();
+}
+
+function pickFreePort(preferred = null) {
+  if (preferred && !state.tunnels.has(preferred)) return preferred;
+  for (const port of PORTS) {
+    if (!state.tunnels.has(port)) return port;
+  }
+  // All slots busy: drain the oldest retiring tunnel immediately.
+  const oldest = state.draining[0];
+  if (oldest) {
+    killTunnel(oldest);
+    return oldest;
+  }
+  return null;
+}
+
+// Reserve distinct free ports for a parallel race. `state.tunnels` only lists
+// already-spawned tunnels, so reservations must be tracked locally.
+function reservePorts(count, preferred = null) {
+  const ports = [];
+  const taken = new Set();
+  for (let i = 0; i < count; i++) {
+    const candidate = i === 0 && preferred && !state.tunnels.has(preferred) && !taken.has(preferred)
+      ? preferred
+      : PORTS.find((p) => !state.tunnels.has(p) && !taken.has(p));
+    if (candidate === undefined || candidate === null) {
+      if (ports.length > 0) break;
+      // No free slot at all: reclaim the oldest draining tunnel.
+      const oldest = state.draining[0];
+      if (oldest === undefined) return [];
+      killTunnel(oldest);
+      taken.delete(oldest);
+      ports.push(oldest);
+      continue;
+    }
+    taken.add(candidate);
+    ports.push(candidate);
+  }
+  return ports;
+}
+
+async function spawnTunnelOn(port, endpoint) {
+  const wireproxy = await ensureBin("wireproxy");
+  const confPath = wireproxyConfPath(port);
+  const profile = fs.readFileSync(profilePath(), "utf8");
+  fs.writeFileSync(confPath, buildWireproxyConfig(profile, { port, endpoint }));
+  const logPath = path.join(getWarpDir(), "wireproxy.log");
+  const logFd = fs.openSync(logPath, "a");
+  let child;
+  try {
+    child = spawn(wireproxy, ["-c", confPath], {
+      cwd: getWarpDir(),
+      stdio: ["ignore", logFd, logFd],
+    });
+  } finally {
+    try { fs.closeSync(logFd); } catch { /* ignore */ }
+  }
+  const tunnel = {
+    port,
+    child,
+    endpoint,
+    epoch: state.epoch,
+    startedAt: new Date().toISOString(),
+    retiring: false,
+    retireTimer: null,
+  };
+  state.tunnels.set(port, tunnel);
+  state.lastEndpoint = endpoint;
+  child.on("exit", () => {
+    const current = state.tunnels.get(port);
+    if (current === tunnel) {
+      state.tunnels.delete(port);
+      if (state.activePort === port) state.activePort = null;
+      state.draining = state.draining.filter((p) => p !== port);
+    }
+  });
+  child.on("error", (e) => {
+    state.lastError = String(e?.message || e);
+  });
+
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (state.tunnels.get(port) !== tunnel) return false;
+    if (await socksProbe({ port, timeoutMs: 1200 })) {
+      return true;
+    }
+    await sleep(250);
+  }
+  killTunnel(port);
+  return false;
+}
+
+// Race several WARP endpoints at once: each handshake lands on its own port and
+// the first tunnel that answers a SOCKS probe wins, the rest are killed. A
+// sequential sweep costs a whole READY_TIMEOUT_MS per dead endpoint, which is
+// what made early hops take ~10s; the race finishes in one timeout window.
+async function bringUpOnEndpoints({ preferredPort = null } = {}) {
+  const endpoints = WARP_ENDPOINTS.map((_, i) => WARP_ENDPOINTS[(endpointCursor + i) % WARP_ENDPOINTS.length]);
+  const winners = [];
+
+  while (endpoints.length > 0) {
+    const batch = endpoints.splice(0, RACE_WIDTH);
+    const ports = reservePorts(batch.length, preferredPort);
+    if (ports.length === 0) break;
+    const attempts = batch.slice(0, ports.length).map((endpoint, i) => ({ endpoint, port: ports[i] }));
+
+    const settled = await new Promise((resolve) => {
+      let pending = attempts.length;
+      let done = false;
+      const results = [];
+      const finish = (winner) => {
+        if (done) return;
+        done = true;
+        resolve({ winner, results });
+      };
+      for (const attempt of attempts) {
+        spawnTunnelOn(attempt.port, attempt.endpoint).then((ok) => {
+          results.push({ ...attempt, ok });
+          if (ok) finish({ ...attempt, ok: true });
+          else if (--pending === 0) finish(null);
+        });
+      }
+    });
+
+    if (settled.winner) {
+      // Keep the winner; drop every other tunnel started for this race.
+      for (const attempt of attempts) {
+        if (attempt.port !== settled.winner.port) killTunnel(attempt.port);
+      }
+      const idx = WARP_ENDPOINTS.indexOf(settled.winner.endpoint);
+      endpointCursor = (idx + 1) % WARP_ENDPOINTS.length;
+      state.lastError = null;
+      state.lastIp = null;
+      state.lastEndpoint = settled.winner.endpoint;
+      const tunnel = state.tunnels.get(settled.winner.port) || null;
+      return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel };
+    }
+    for (const attempt of attempts) killTunnel(attempt.port);
+    winners.push(attempts.map((a) => a.endpoint).join(","));
+  }
+
+  return { ok: false, error: winners.length ? `tunnel not ready via ${winners.join(" / ")}` : "no free local port" };
+}
+
+function relayUrlList(extra = []) {
+  const out = [];
+  const push = (raw) => {
+    const value = String(raw || "").trim();
+    if (!value || out.includes(value)) return;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") out.push(parsed.toString());
+    } catch { /* ignore invalid */ }
+  };
+  for (const raw of String(process.env.WARP_REGISTER_RELAY || "").split(",")) push(raw);
+  for (const raw of extra) push(raw);
+  return out;
+}
+
+// Relay URLs (Cloudflare/Vercel/Deno/Netlify workers) supplied by the app layer
+// so the engine itself never imports the DB. They bootstrap the first WARP
+// device when Cloudflare rate-limits registration from this host IP.
+let configuredRelays = [];
+
+/** Set the relay base URLs the engine may use to bootstrap registration. */
+export function setRegisterRelays(urls = []) {
+  configuredRelays = Array.isArray(urls) ? urls.filter((u) => typeof u === "string") : [];
+}
+
+async function registerViaActiveTunnelOrFallback() {
+  const active = activeTunnel();
+  const attempts = [];
+  if (active) attempts.push({ type: "socks", port: active.port });
+  for (const url of relayUrlList(configuredRelays)) attempts.push({ type: "relay", url });
+  attempts.push({ type: "direct" });
+  const errors = [];
+  for (const via of attempts) {
+    try {
+      const result = await registerFreshAccount(via);
+      if (result.ok) return { ...result, viaType: via.type };
+      errors.push(`${via.type}: ${result.error}`);
+    } catch (error) {
+      errors.push(`${via.type}: ${String(error?.message || error)}`);
+    }
+  }
+  return { ok: false, error: errors.join(" | ").slice(0, 400) };
+}
+
+// Clean the slots left by a previous process (dev restart, crash) so the first
+// request does not inherit a foreign wireproxy bound to our ports.
+async function cleanupStaleTunnels() {
+  const dir = getWarpDir();
+  if (/['";`$]/.test(dir)) return;
+  const confs = PORTS.map((port) => wireproxyConfPath(port)).filter((p) => fs.existsSync(p));
+  if (confs.length === 0) return;
+  await new Promise((resolve) => {
+    try {
+      execFile("pkill", ["-f", path.join(dir, "wireproxy")], () => resolve());
+    } catch { resolve(); }
+  });
+  await sleep(150);
+}
+
+async function start() {
+  fs.mkdirSync(getWarpDir(), { recursive: true });
+  await ensureBin("wireproxy");
+  // Only sweep foreign wireproxies when we own no tunnel: draining tunnels are
+  // still serving requests that were routed before the rotation.
+  if (state.tunnels.size === 0) await cleanupStaleTunnels();
+
+  // A profile on disk is enough to bring a tunnel up (e.g. one written by an
+  // older wgcf-based install); registration is only needed when it is missing.
+  const hasProfile = fs.existsSync(profilePath());
+  if (!hasProfile) {
+    const reg = await registerViaActiveTunnelOrFallback();
+    if (!reg.ok) throw new Error(`WARP registration failed: ${reg.error}`);
+    log("REG", `registered fresh WARP device via ${reg.viaType}`);
+  }
+
+  let brought = await bringUpOnEndpoints({ preferredPort: BASE_PORT });
+  if (!brought.ok) {
+    // The stored device may be stale; register a fresh one and retry once.
+    const reg = await registerViaActiveTunnelOrFallback();
+    if (reg.ok) brought = await bringUpOnEndpoints({ preferredPort: BASE_PORT });
+  }
+  if (!brought.ok) {
+    throw new Error(`wireproxy tunnel not ready within ${READY_TIMEOUT_MS / 1000}s per endpoint (port ${BASE_PORT})`);
+  }
+  const started = state.tunnels.get(brought.port);
+  if (!started) throw new Error("WARP tunnel exited while starting");
+  state.activePort = brought.port;
+  started.epoch = state.epoch;
+  state.lastError = null;
+  log("START", `tunnel up via ${proxyUrlForPort(brought.port)} | endpoint ${brought.endpoint}`);
+}
+
+export async function ensureStarted() {
+  const current = activeTunnel();
+  if (current && await socksProbe({ port: current.port, timeoutMs: 1200 })) return true;
+  if (state.starting) return await state.starting;
+  if (current) {
+    // Tunnel exists but is not dialable any more (dead handshake) — drain it.
+    retireTunnel(current.port, 0);
+  }
+  state.starting = start()
+    .then(() => true)
+    .catch((e) => {
+      state.lastError = String(e?.message || e);
+      log("START", `failed: ${state.lastError}`);
+      return false;
+    })
+    .finally(() => { state.starting = null; });
+  return await state.starting;
+}
+
+async function doHop() {
+  log("HOP", "rotating to a fresh WARP account");
+  const previousPort = state.activePort;
+  const previousTunnel = activeTunnel();
+  const prevAccount = loadAccount();
+  const prevProfile = fs.existsSync(profilePath()) ? fs.readFileSync(profilePath(), "utf8") : null;
+
+  let last = { ok: false, error: "no attempt" };
+  for (let attempt = 1; attempt <= ACCOUNT_ATTEMPTS_PER_HOP; attempt++) {
+    const reg = await registerViaActiveTunnelOrFallback();
+    if (!reg.ok) {
+      last = { ok: false, error: reg.error };
+      log("HOP", `registration failed: ${reg.error}`);
+      continue;
+    }
+    const brought = await bringUpOnEndpoints({ preferredPort: null });
+    if (brought.ok) {
+      const tunnel = state.tunnels.get(brought.port);
+      if (!tunnel) {
+        last = { ok: false, error: "fresh tunnel exited before it could be activated" };
+        log("HOP", `attempt ${attempt}/${ACCOUNT_ATTEMPTS_PER_HOP}: ${last.error}`);
+        continue;
+      }
+      const nextEpoch = state.epoch + 1;
+      state.epoch = nextEpoch;
+      tunnel.epoch = nextEpoch;
+      state.activePort = brought.port;
+      state.lastHopAt = Date.now();
+      state.lastIp = null;
+      state.lastError = null;
+      if (previousPort && previousPort !== brought.port) {
+        // Keep the old identity alive for in-flight requests; the new port
+        // also means a new TLS session (cache key = proxy URL).
+        retireTunnel(previousPort);
+      }
+      log("HOP", `egress rotated -> fresh WARP device (port ${brought.port}, endpoint ${brought.endpoint}, via ${reg.viaType})`);
+      return { ok: true, endpoint: brought.endpoint, port: brought.port, hops: state.epoch, epoch: nextEpoch, previousPort: previousPort || null, via: reg.viaType };
+    }
+    last = { ok: false, error: brought.error };
+    log("HOP", `attempt ${attempt}/${ACCOUNT_ATTEMPTS_PER_HOP} tunnel not ready: ${brought.error}`);
+  }
+
+  // Best effort: restore the previous device/profile and bring a tunnel back
+  // up so the pool is not left pointing at a dead proxy.
+  if (prevAccount) {
+    try { fs.writeFileSync(accountPath(), JSON.stringify(prevAccount, null, 2)); } catch { /* ignore */ }
+  }
+  if (prevProfile) {
+    try { fs.writeFileSync(profilePath(), prevProfile); } catch { /* ignore */ }
+  }
+  if (previousTunnel && await socksProbe({ port: previousTunnel.port, timeoutMs: 1200 })) {
+    state.activePort = previousTunnel.port;
+  } else {
+    try {
+      const restored = await bringUpOnEndpoints({ preferredPort: previousPort || BASE_PORT });
+      if (restored.ok) state.activePort = restored.port;
+    } catch { /* ignore */ }
+  }
+  state.lastError = last.error;
+  return last;
+}
+
+// Serialize hops: concurrent 429 retries must not spawn competing wireproxies.
+export function hop() {
+  const runNext = hopChain.then(() => doHop());
+  hopChain = runNext.catch(() => {});
+  return runNext;
+}
+
+export async function stop() {
+  killAllTunnels();
+  await killStaleWireproxy();
+  log("STOP", "wireproxy stopped");
+}
+
+export function getProxyUrl() {
+  const port = state.activePort || state.draining[0] || BASE_PORT;
+  return proxyUrlForPort(port);
+}
+
+/** Increments on every egress rotation; fed into the OpenCode session key so a
+ *  retried request after a hop mints a fresh session instead of reusing the
+ *  one the burnt egress was metered against. */
+export function getWarpEpoch() {
+  return state.epoch;
+}
+
+export function getStatus() {
+  loadHealth();
+  const active = activeTunnel();
+  return {
+    enabled: true,
+    running: !!active,
+    pid: active?.child?.pid || null,
+    startedAt: active?.startedAt || null,
+    proxyUrl: getProxyUrl(),
+    port: active?.port || state.activePort || null,
+    ports: [...PORTS],
+    tunnels: [...state.tunnels.values()].map((t) => ({ port: t.port, endpoint: t.endpoint, pid: t.child?.pid || null, retiring: t.retiring === true, epoch: t.epoch })),
+    hops: state.epoch,
+    epoch: state.epoch,
+    lastHopAt: state.lastHopAt ? new Date(state.lastHopAt).toISOString() : null,
+    lastIp: state.lastIp,
+    lastError: state.lastError,
+    lastEndpoint: state.lastEndpoint,
+    endpoints: [...WARP_ENDPOINTS],
+    dataDir: getWarpDir(),
+    maxHops: DEFAULT_MAX_HOPS,
+    graceMs: GRACE_MS,
+    health: {
+      epochLimitCount: state.epochLimitCount,
+      limitStreakThreshold: LIMIT_STREAK_THRESHOLD,
+      cooldownUntil: state.cooldownUntil ? new Date(state.cooldownUntil).toISOString() : null,
+      cooldownRemainingMs: Math.max(0, state.cooldownUntil - Date.now()),
+      cooldownReason: state.cooldownReason,
+      outcomes: { ...state.outcomes },
+    },
+  };
+}
+
+/** Test endpoint for the proxy-pool "Test" button: tunnel must be up and dialable. */
+export async function testWarpPool() {
+  const startedAt = Date.now();
+  const ready = await ensureStarted();
+  if (!ready) {
+    return { ok: false, status: 500, error: state.lastError || "WARP tunnel not ready", elapsedMs: Date.now() - startedAt };
+  }
+  const active = activeTunnel();
+  const dialable = await socksProbe({ port: active?.port || BASE_PORT, timeoutMs: 3000 });
+  return dialable
+    ? { ok: true, status: 200, statusText: "OK", elapsedMs: Date.now() - startedAt }
+    : { ok: false, status: 500, error: "WARP SOCKS5 port not dialable", elapsedMs: Date.now() - startedAt };
+}
+
+// ─── Retry policy (pure helpers; consumed by the chat loop hook) ──────────
+
+export function isLimitLike(status, errorText) {
+  if (Number(status) === 429) return true;
+  const text = String(errorText || "").toLowerCase();
+  // FreeUsageLimitError is the camel-cased form OpenCode returns, so accept an
+  // optional separator between the words as well as the spaced wording.
+  return /usage.?limit|rate.?limit|too many requests/.test(text);
+}
+
+/**
+ * Pure decision: should the chat loop hop and retry this failed result?
+ * Returns { shouldHop, retry, maxHops, reason }.
+ */
+export function evaluateHopDecision(credentials, result, hopsUsed, currentEpoch = 0) {
+  const data = credentials?.providerSpecificData || {};
+  if (data.connectionProxyPoolType !== "warp") return { shouldHop: false, retry: false, reason: "not-warp" };
+  const maxHops = Number(data.warpMaxHops) > 0 ? Number(data.warpMaxHops) : DEFAULT_MAX_HOPS;
+  if (data.warpAutoHop === false) return { shouldHop: false, retry: false, reason: "disabled", maxHops };
+  if (!isLimitLike(result?.status, result?.error)) return { shouldHop: false, retry: false, reason: "not-limit", maxHops };
+  if (Number(hopsUsed) >= maxHops) return { shouldHop: false, retry: false, reason: "max-hops", maxHops };
+  // Another request already rotated the egress after this one was routed:
+  // retry on the fresh identity without burning a second hop.
+  const routedEpoch = Number(data.warpEpoch) || 0;
+  if (Number(currentEpoch) > routedEpoch) {
+    return { shouldHop: false, retry: true, maxHops, reason: "already-rotated" };
+  }
+  return { shouldHop: true, retry: false, maxHops, reason: "limit" };
+}
+
+/** True once enough fresh identities were rejected in a row that the block is
+ *  clearly not per-egress — time to stop minting accounts for a while. */
+export function shouldTripCircuit(limitStreak, threshold = LIMIT_STREAK_THRESHOLD) {
+  return Number(limitStreak) >= Number(threshold) && Number(threshold) > 0;
+}
+
+function healthPath() {
+  return path.join(getWarpDir(), "health.json");
+}
+
+// Persist the cooldown so a restart (dev reload, deploy, crash) does not start
+// with a closed circuit and immediately mint more WARP devices against a lane
+// that is still rejecting everything.
+function loadHealth() {
+  if (healthLoaded) return;
+  healthLoaded = true;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(healthPath(), "utf8"));
+    const until = Number(parsed?.cooldownUntil) || 0;
+    if (until > Date.now()) {
+      state.cooldownUntil = until;
+      state.cooldownReason = typeof parsed.cooldownReason === "string" ? parsed.cooldownReason : null;
+    }
+    state.epochLimitCount = Number(parsed?.epochLimitCount) || 0;
+    if (parsed?.outcomes && typeof parsed.outcomes === "object") {
+      state.outcomes = {
+        ok: Number(parsed.outcomes.ok) || 0,
+        limited: Number(parsed.outcomes.limited) || 0,
+        lastAt: parsed.outcomes.lastAt || null,
+        lastStatus: parsed.outcomes.lastStatus ?? null,
+      };
+    }
+  } catch { /* no file yet */ }
+}
+
+function saveHealth() {
+  if (healthSaving) return healthSaving;
+  healthSaving = Promise.resolve().then(() => {
+    try {
+      const dir = getWarpDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(healthPath(), JSON.stringify({
+        cooldownUntil: state.cooldownUntil,
+        cooldownReason: state.cooldownReason,
+        epochLimitCount: state.epochLimitCount,
+        outcomes: state.outcomes,
+        updatedAt: new Date().toISOString(),
+      }, null, 2));
+    } catch { /* best effort */ }
+    healthSaving = null;
+  });
+  return healthSaving;
+}
+
+function recordLimitedOutcome(status, logApi) {
+  loadHealth();
+  state.outcomes.limited += 1;
+  state.outcomes.lastAt = new Date().toISOString();
+  state.outcomes.lastStatus = status ?? null;
+  state.epochLimitCount += 1;
+  if (shouldTripCircuit(state.epochLimitCount)) {
+    state.cooldownUntil = Date.now() + COOLDOWN_MS;
+    state.cooldownReason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
+    state.epochLimitCount = 0;
+    (logApi?.warn || log)("WARP", `circuit open: ${state.cooldownReason}; pausing hops for ${Math.round(COOLDOWN_MS / 1000)}s`);
+  }
+  return saveHealth();
+}
+
+function recordOkOutcome() {
+  loadHealth();
+  state.outcomes.ok += 1;
+  state.outcomes.lastAt = new Date().toISOString();
+  state.outcomes.lastStatus = 200;
+  state.epochLimitCount = 0;
+  state.cooldownUntil = 0;
+  state.cooldownReason = null;
+  return saveHealth();
+}
+
+/**
+ * Chat-loop hook: rotate the WARP egress and tell the caller to retry the same
+ * request. Returns "hopped" | "rotated" | false. Never throws — a failed hop
+ * leaves the original error to propagate.
+ */
+export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null) {
+  const decision = evaluateHopDecision(credentials, result, hopsUsed, state.epoch);
+  if (!decision.shouldHop && !decision.retry) return false;
+  if (decision.retry) {
+    (logApi?.debug || logApi?.warn || log)("WARP", `limit (${result?.status}) on ${credentials?.connectionName || "noauth"}: egress already rotated, retrying on the fresh identity`);
+    return "rotated";
+  }
+  // Health/cooldown: do not keep creating WARP devices while the upstream free
+  // lane rejects every fresh identity. The request fails fast with its 429.
+  loadHealth();
+  if (state.cooldownUntil > Date.now()) {
+    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - Date.now()) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
+    return false;
+  }
+  try {
+    const name = credentials?.connectionName || credentials?.connectionId || "noauth";
+    (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}`);
+    const outcome = await hop();
+    if (outcome?.ok !== true) return false;
+    await recordLimitedOutcome(result?.status, logApi);
+    return "hopped";
+  } catch (error) {
+    (logApi?.warn || log)("WARP", `hop failed: ${String(error?.message || error)}`);
+    return false;
+  }
+}
+
+/** Called by the chat loop when a WARP-routed request succeeds, so the health
+ *  counters clear and a previously opened circuit closes. */
+export function noteWarpSuccess() {
+  recordOkOutcome();
+}
+
+// Compare network blocks the way openhop does: IPv6 /64, IPv4 /24.
+export function sameBlock(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.includes(":") && b.includes(":")) {
+    return a.split(":").slice(0, 4).join(":") === b.split(":").slice(0, 4).join(":");
+  }
+  if (!a.includes(":") && !b.includes(":")) {
+    return a.split(".").slice(0, 3).join(".") === b.split(".").slice(0, 3).join(".");
+  }
+  return false;
+}
+
+export const __test__ = {
+  BINARIES,
+  WARP_ENDPOINTS,
+  PORTS,
+  RACE_WIDTH,
+  reservePorts,
+  getWarpDir,
+  accountPath,
+  profilePath,
+  parseWireguardProfile,
+  profileFromRegistration,
+  buildWireproxyConfig,
+  generateX25519Keypair,
+  extractFromTarGz,
+  socksProbe,
+  evaluateHopDecision,
+  isLimitLike,
+  sameBlock,
+  shouldTripCircuit,
+  healthPath,
+  loadHealth,
+  LIMIT_STREAK_THRESHOLD,
+  COOLDOWN_MS,
+  state,
+};
