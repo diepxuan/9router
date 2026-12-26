@@ -283,3 +283,26 @@ test("maybeHopRetry refuses to hop while the cooldown is active", async () => {
     state.outcomes = snapshot.outcomes;
   }
 });
+
+test("parseWireproxyProcesses finds slot wireproxies and their ports", () => {
+  const prefix = "/root/.9router/warp/wireproxy";
+  const ps = [
+    "  101 /root/.9router/warp/bin/wireproxy -c /root/.9router/warp/wireproxy-42910.conf",
+    "  102 /root/.9router/warp/bin/wireproxy -c /root/.9router/warp/wireproxy-42912.conf",
+    "  103 node server.js",
+    "  104 /usr/bin/ps -eo pid,args",
+  ].join("\n");
+  const parsed = __test__.parseWireproxyProcesses(ps, prefix);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed.map((p) => p.port).sort((a, b) => a - b), [42910, 42912]);
+  assert.equal(parsed[0].pid, 101);
+  // A wireproxy from another install (different data dir) is ignored.
+  const other = "  200 /tmp/other/wireproxy -c /tmp/other/wireproxy-42910.conf";
+  assert.equal(__test__.parseWireproxyProcesses(other, prefix).length, 0);
+});
+
+test("parseWireproxyProcesses tolerates empty or odd ps output", () => {
+  const prefix = "/root/.9router/warp/wireproxy";
+  assert.deepEqual(__test__.parseWireproxyProcesses("", prefix), []);
+  assert.deepEqual(__test__.parseWireproxyProcesses("\n\nnot-a-pid line\n", prefix), []);
+});

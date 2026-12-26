@@ -694,6 +694,81 @@ function killStaleWireproxy() {
   });
 }
 
+// A wireproxy that is NOT in state.tunnels but still holds a slot port (left by
+// a previous process, a lost race, or a kill that raced a spawn) keeps the port
+// bound. The next hop then spawns on that port, the new child cannot bind and
+// exits immediately, and the hop reports "fresh tunnel exited before it could be
+// activated" forever. Sweep those orphans and reclaim the port before spawning.
+export function parseWireproxyProcesses(psOutput, prefix) {
+  const out = [];
+  for (const line of String(psOutput || "").split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const args = m[2];
+    if (!args.includes(prefix)) continue;
+    const conf = args.match(/wireproxy-(\d+)\.conf/);
+    out.push({ pid, args, port: conf ? Number(conf[1]) : null });
+  }
+  return out;
+}
+
+async function sweepOrphanWireproxies() {
+  const tracked = new Set();
+  for (const tunnel of state.tunnels.values()) {
+    if (tunnel?.child?.pid) tracked.add(tunnel.child.pid);
+  }
+  const dir = getWarpDir();
+  if (/['";`$]/.test(dir)) return [];
+  const prefix = path.join(dir, "wireproxy");
+  const psOutput = await new Promise((resolve) => {
+    execFile("ps", ["-eo", "pid,args"], (err, stdout) => resolve(err ? "" : String(stdout || "")));
+  });
+  const killed = [];
+  for (const proc of parseWireproxyProcesses(psOutput, prefix)) {
+    if (tracked.has(proc.pid) || proc.pid === process.pid) continue;
+    if (proc.port !== null && !PORTS.includes(proc.port)) continue;
+    try {
+      process.kill(proc.pid, "SIGKILL");
+      killed.push(proc.pid);
+    } catch { /* already gone */ }
+  }
+  if (killed.length) log("TUNNEL", `killed ${killed.length} orphan wireproxy (${killed.join(",")}) to free slot ports`);
+  if (killed.length) await sleep(200);
+  return killed;
+}
+
+// A slot port is reclaimable once nothing answers SOCKS on it any more.
+async function reclaimPort(port) {
+  if (!PORTS.includes(port)) return true;
+  if (await socketsProbeAlive(port)) {
+    await sweepOrphanWireproxies();
+  }
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    if (!(await socksProbe({ port, timeoutMs: 500 }))) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+function socketsProbeAlive(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (alive) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), 700);
+    socket.on("connect", () => finish(true));
+    socket.on("error", () => finish(false));
+  });
+}
+
 function killTunnel(port) {
   const tunnel = state.tunnels.get(port);
   if (!tunnel) return;
@@ -759,8 +834,20 @@ function reservePorts(count, preferred = null) {
   return ports;
 }
 
-async function spawnTunnelOn(port, endpoint) {
+async function spawnTunnelOn(port, endpoint, token = null) {
   const wireproxy = await ensureBin("wireproxy");
+  // A race loser may be cancelled while it is still awaiting ensureBin / the
+  // port reclaim. Without this check it would spawn AFTER the winner was
+  // picked and stay alive untracked (the orphan that broke the next hop).
+  if (token?.cancelled) return false;
+  // The slot must actually be free: an orphan wireproxy (not tracked by
+  // state.tunnels) would keep the port bound, the new child would exit at once
+  // and the hop would fail with "fresh tunnel exited before it could be activated".
+  if (!(await reclaimPort(port))) {
+    state.lastError = `slot port ${port} still bound by a foreign listener`;
+    return false;
+  }
+  if (token?.cancelled) return false;
   const confPath = wireproxyConfPath(port);
   const profile = fs.readFileSync(profilePath(), "utf8");
   fs.writeFileSync(confPath, buildWireproxyConfig(profile, { port, endpoint }));
@@ -774,6 +861,10 @@ async function spawnTunnelOn(port, endpoint) {
     });
   } finally {
     try { fs.closeSync(logFd); } catch { /* ignore */ }
+  }
+  if (token?.cancelled) {
+    try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    return false;
   }
   const tunnel = {
     port,
@@ -822,7 +913,11 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
     const batch = endpoints.splice(0, RACE_WIDTH);
     const ports = reservePorts(batch.length, preferredPort);
     if (ports.length === 0) break;
-    const attempts = batch.slice(0, ports.length).map((endpoint, i) => ({ endpoint, port: ports[i] }));
+    const attempts = batch.slice(0, ports.length).map((endpoint, i) => ({
+      endpoint,
+      port: ports[i],
+      token: { cancelled: false },
+    }));
 
     const settled = await new Promise((resolve) => {
       let pending = attempts.length;
@@ -834,7 +929,7 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
         resolve({ winner, results });
       };
       for (const attempt of attempts) {
-        spawnTunnelOn(attempt.port, attempt.endpoint).then((ok) => {
+        spawnTunnelOn(attempt.port, attempt.endpoint, attempt.token).then((ok) => {
           results.push({ ...attempt, ok });
           if (ok) finish({ ...attempt, ok: true });
           else if (--pending === 0) finish(null);
@@ -843,19 +938,36 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
     });
 
     if (settled.winner) {
-      // Keep the winner; drop every other tunnel started for this race.
-      for (const attempt of attempts) {
-        if (attempt.port !== settled.winner.port) killTunnel(attempt.port);
-      }
-      const idx = WARP_ENDPOINTS.indexOf(settled.winner.endpoint);
-      endpointCursor = (idx + 1) % WARP_ENDPOINTS.length;
-      state.lastError = null;
-      state.lastIp = null;
-      state.lastEndpoint = settled.winner.endpoint;
       const tunnel = state.tunnels.get(settled.winner.port) || null;
-      return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel };
+      if (tunnel) {
+        // Keep the winner; drop every other tunnel started for this race.
+        // Cancelling the token covers a loser still awaiting ensureBin, which
+        // killTunnel alone would miss (nothing registered yet → leaked child).
+        for (const attempt of attempts) {
+          if (attempt.port === settled.winner.port) continue;
+          attempt.token.cancelled = true;
+          killTunnel(attempt.port);
+        }
+        const idx = WARP_ENDPOINTS.indexOf(settled.winner.endpoint);
+        endpointCursor = (idx + 1) % WARP_ENDPOINTS.length;
+        state.lastError = null;
+        state.lastIp = null;
+        state.lastEndpoint = settled.winner.endpoint;
+        return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel };
+      }
+      // The child exited (or was retired) between the probe and here: treat the
+      // attempt as failed and keep trying the remaining endpoints.
+      for (const attempt of attempts) {
+        attempt.token.cancelled = true;
+        killTunnel(attempt.port);
+      }
+      winners.push(`${settled.winner.endpoint} (exited)`);
+      continue;
     }
-    for (const attempt of attempts) killTunnel(attempt.port);
+    for (const attempt of attempts) {
+      attempt.token.cancelled = true;
+      killTunnel(attempt.port);
+    }
     winners.push(attempts.map((a) => a.endpoint).join(","));
   }
 
@@ -906,27 +1018,13 @@ async function registerViaActiveTunnelOrFallback() {
   return { ok: false, error: errors.join(" | ").slice(0, 400) };
 }
 
-// Clean the slots left by a previous process (dev restart, crash) so the first
-// request does not inherit a foreign wireproxy bound to our ports.
-async function cleanupStaleTunnels() {
-  const dir = getWarpDir();
-  if (/['";`$]/.test(dir)) return;
-  const confs = PORTS.map((port) => wireproxyConfPath(port)).filter((p) => fs.existsSync(p));
-  if (confs.length === 0) return;
-  await new Promise((resolve) => {
-    try {
-      execFile("pkill", ["-f", path.join(dir, "wireproxy")], () => resolve());
-    } catch { resolve(); }
-  });
-  await sleep(150);
-}
-
 async function start() {
   fs.mkdirSync(getWarpDir(), { recursive: true });
   await ensureBin("wireproxy");
-  // Only sweep foreign wireproxies when we own no tunnel: draining tunnels are
-  // still serving requests that were routed before the rotation.
-  if (state.tunnels.size === 0) await cleanupStaleTunnels();
+  // Sweep untracked wireproxies holding our slot ports (left by a previous
+  // process or a lost race). Tracked tunnels — including draining ones still
+  // serving in-flight requests — are kept.
+  await sweepOrphanWireproxies();
 
   // A profile on disk is enough to bring a tunnel up (e.g. one written by an
   // older wgcf-based install); registration is only needed when it is missing.
@@ -975,6 +1073,7 @@ export async function ensureStarted() {
 
 async function doHop() {
   log("HOP", "rotating to a fresh WARP account");
+  await sweepOrphanWireproxies();
   const previousPort = state.activePort;
   const previousTunnel = activeTunnel();
   const prevAccount = loadAccount();
@@ -1274,6 +1373,7 @@ export const __test__ = {
   PORTS,
   RACE_WIDTH,
   reservePorts,
+  parseWireproxyProcesses,
   getWarpDir,
   accountPath,
   profilePath,

@@ -164,7 +164,7 @@
     },
     {
       "id": "warp-egress-hop",
-      "description": "OpenCode free-tier 429 bypass: userspace Cloudflare WARP tunnel pools (native WARP device registration + wireproxy SOCKS5), blue-green /64 egress hop, retry-same-request on limit error, per-request hop budget + session epoch reset, racing endpoints, pool health/circuit breaker cooldown.",
+      "description": "OpenCode free-tier 429 bypass: userspace Cloudflare WARP tunnel pools (native WARP device registration + wireproxy SOCKS5), blue-green /64 egress hop, retry-same-request on limit error, per-request hop budget + session epoch reset, racing endpoints, pool health/circuit breaker cooldown, orphan wireproxy sweep + slot port reclaim.",
       "overlayFiles": [
         "open-sse/diepxuan/warp/index.js",
         "tests/unit/warp-hop.test.mjs",
