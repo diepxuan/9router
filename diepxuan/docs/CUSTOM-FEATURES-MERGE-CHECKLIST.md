@@ -192,6 +192,7 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Verify live: 5 request liên tiếp `oc/deepseek-v4.1-flash-free` qua router đều 200 (request cần tới 8 hop, các request sau 1-2s); `ensureStarted` ~9s, hop ~2.5-9s.
 - Test: `tests/unit/warp-hop.test.mjs` (20 test); checker PASS 56/0.
 - Health/cooldown theo pool: `shouldTripCircuit` mở circuit sau N identity mới liên tiếp vẫn 429 (`WARP_LIMIT_STREAK` mặc định 6, `WARP_COOLDOWN_MS` mặc định 10 phút); `noteWarpSuccess()` reset khi request WARP thành công; `GET /api/warp/status` trả `health.*`.
+- Sửa 2026-12-26: `burnEgressIdentity` gọi `loadHealth()` trước `saveHealth()` — tránh ghi đè mất cooldown/outcomes đã persist khi cold start (nhánh "rotated" burn trước lần load đầu).
 - Sửa 2026-12-26: reserve slot probe half-open trước khi hop (`reserveProbeSlot`/`releaseProbeSlot`) — hết race `4/3 probes` khi hai request 429 đồng thời.
 - Sửa 2026-12-26: burn /64 ưu tiên `retry-after` của upstream (`parseRetryAfterMs`); `hop({checkCooldown})` + `queuedHopBlocked` chặn hop xếp hàng sau khi circuit đã mở (manual `POST /api/warp/hop` vẫn bypass).
 - Bổ sung 2026-12-26 (học từ Tazmyan/LarpCode): pool endpoint WARP 15 địa chỉ + `WARP_ENDPOINTS` override + `rankWarpEndpoints` theo `endpointStats`; burn identity IPv6 /64 (`canonicalEgressIdentity`, `nextFreeReset` = UTC midnight+65 phút, lưu `health.json` `burned[]`); readiness proof qua Cloudflare trace (`warp=on` + `ip=`) trong `bringUpOnEndpoints`/`testWarpPool`; clamp `MAX_COOLDOWN_LEVEL`.

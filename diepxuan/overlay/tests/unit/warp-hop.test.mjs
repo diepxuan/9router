@@ -608,3 +608,106 @@ test("reserveProbeSlot never hands out more than the half-open budget", () => {
   releaseProbeSlot(null);
   assert.equal(reserveProbeSlot(null), false);
 });
+
+test("burning persists alongside an existing health snapshot", async () => {
+  // saveHealth() writes the WHOLE snapshot. This asserts a burn keeps the
+  // seeded cooldown/outcomes intact. The cold-start ordering (burn before the
+  // first loadHealth) is covered separately by the subprocess test below.
+  const { state, healthPath, saveHealth, loadHealth, burnEgressIdentity } = __test__;
+  const fs = await import("node:fs");
+  const healthFile = healthPath();
+  const before = new Map(state.burnedIps);
+  const snapshot = {
+    cooldownUntil: state.cooldownUntil,
+    cooldownReason: state.cooldownReason,
+    cooldownLevel: state.cooldownLevel,
+    probesUsed: state.probesUsed,
+    epochLimitCount: state.epochLimitCount,
+    outcomes: { ...state.outcomes },
+  };
+  let previousFile = null;
+  try {
+    previousFile = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, "utf8") : null;
+    // Seed the on-disk snapshot with a live cooldown, then simulate an unloaded
+    // process state (the burn happens before loadHealth in the rotated branch).
+    state.burnedIps.clear();
+    state.cooldownUntil = Date.now() + 600_000;
+    state.cooldownReason = "persisted";
+    state.cooldownLevel = 2;
+    state.probesUsed = 1;
+    state.epochLimitCount = 3;
+    state.outcomes = { ok: 5, limited: 7, lastAt: null, lastStatus: 429 };
+    await saveHealth();
+    // burnEgressIdentity itself calls loadHealth() before saving; assert the
+    // file still carries the seeded cooldown after the burn.
+    burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", Date.now(), Date.now() + 60_000);
+    await new Promise((r) => setTimeout(r, 30));
+    loadHealth();
+    const raw = JSON.parse(fs.readFileSync(healthFile, "utf8"));
+    assert.ok(raw.cooldownUntil > Date.now(), "cooldownUntil survives the burn write");
+    assert.equal(raw.cooldownReason, "persisted");
+    assert.equal(raw.cooldownLevel, 2);
+    assert.equal(raw.probesUsed, 1);
+    assert.equal(raw.epochLimitCount, 3);
+    assert.equal(raw.outcomes.ok, 5);
+    assert.equal(raw.outcomes.limited, 7);
+    assert.ok(Array.isArray(raw.burned), "burn still persisted");
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+    state.cooldownUntil = snapshot.cooldownUntil;
+    state.cooldownReason = snapshot.cooldownReason;
+    state.cooldownLevel = snapshot.cooldownLevel;
+    state.probesUsed = snapshot.probesUsed;
+    state.epochLimitCount = snapshot.epochLimitCount;
+    state.outcomes = snapshot.outcomes;
+    if (previousFile !== null) fs.writeFileSync(healthFile, previousFile);
+  }
+});
+
+test("a burn before the first loadHealth does not clobber the on-disk cooldown", async () => {
+  // Regression: the "rotated" branch burns before any loadHealth() runs. With a
+  // cold module state, saveHealth() used to write zeros over the persisted
+  // cooldown. Run in a child process so the module really starts unloaded.
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "warp-burn-order-"));
+  try {
+    fs.mkdirSync(path.join(dir, "warp"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "warp", "health.json"), JSON.stringify({
+      cooldownUntil: 9_999_999_999_999,
+      cooldownReason: "persisted",
+      cooldownLevel: 2,
+      probesUsed: 1,
+      epochLimitCount: 3,
+      outcomes: { ok: 5, limited: 7, lastAt: null, lastStatus: 429 },
+      burned: [],
+    }));
+    const script = `
+      const w = await import(${JSON.stringify(path.join(ROOT, "open-sse/diepxuan/warp/index.js"))});
+      w.burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", Date.now(), Date.now() + 60000);
+      await new Promise((r) => setTimeout(r, 80));
+      const j = JSON.parse((await import("node:fs")).readFileSync(process.env.DATA_DIR + "/warp/health.json", "utf8"));
+      process.stdout.write(JSON.stringify(j));
+      process.exit(0);
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, DATA_DIR: dir },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const raw = JSON.parse(out.slice(out.indexOf("{")));
+    assert.equal(raw.cooldownUntil, 9_999_999_999_999, "persisted cooldown survives the burn");
+    assert.equal(raw.cooldownReason, "persisted");
+    assert.equal(raw.cooldownLevel, 2);
+    assert.equal(raw.probesUsed, 1);
+    assert.equal(raw.epochLimitCount, 3);
+    assert.equal(raw.outcomes.ok, 5);
+    assert.equal(raw.outcomes.limited, 7);
+    assert.ok(Array.isArray(raw.burned) && raw.burned.length === 1, "burn still persisted");
+    assert.equal(raw.burned[0].identity, "2a09:bac5:d41f:2e1e::");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

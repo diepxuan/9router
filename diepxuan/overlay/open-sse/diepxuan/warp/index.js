@@ -857,7 +857,13 @@ export function burnEgressIdentity(identity, reason = "free-limit", now = Date.n
   }
   log("BURN", `burned egress identity ${canonical} (${reason}); blocked until ${new Date(burnedExpiresAt(canonical, now, until)).toISOString()}`);
   // Fire-and-forget durable write; the burn set must survive a restart.
-  try { void saveHealth(); } catch { /* best effort */ }
+  // loadHealth() first: saveHealth() writes the WHOLE snapshot, so writing
+  // before the on-disk cooldown has been read would clobber a persisted
+  // cooldown with zero (the "rotated" branch burns before any loadHealth).
+  try {
+    loadHealth();
+    void saveHealth();
+  } catch { /* best effort */ }
   return canonical;
 }
 
