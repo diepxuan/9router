@@ -1157,11 +1157,23 @@ function reservePorts(count, preferred = null) {
 
 /** Identity the request behind these credentials was routed through (the
  *  tunnel that owned its proxy port), falling back to the active one. */
+export function portFromProxyUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `socks5://${raw}`);
+    const port = Number(parsed.port);
+    if (Number.isInteger(port) && port > 0) return port;
+  } catch { /* fall through to the manual scan */ }
+  // Manual scan: the port is the digits after the LAST colon of the host part.
+  const match = raw.match(/:([0-9]{1,5})(?:[/?#]|$)/);
+  return match ? Number(match[1]) : null;
+}
+
 function routedIdentity(credentials) {
-  const url = String(credentials?.providerSpecificData?.connectionProxyUrl || "");
-  const match = url.match(/:([0-9]{2,5})\b/);
-  if (match) {
-    const tunnel = state.tunnels.get(Number(match[1]));
+  const port = portFromProxyUrl(credentials?.providerSpecificData?.connectionProxyUrl);
+  if (port) {
+    const tunnel = state.tunnels.get(port);
     if (tunnel?.identity) return tunnel.identity;
   }
   const active = activeTunnel();
@@ -1863,6 +1875,8 @@ export const __test__ = {
   isBurnedIp,
   rankWarpEndpoints,
   warpEndpointPool,
+  portFromProxyUrl,
+  routedIdentity,
   validWarpEndpoint,
   DEFAULT_WARP_ENDPOINTS,
   evaluateHopDecision,

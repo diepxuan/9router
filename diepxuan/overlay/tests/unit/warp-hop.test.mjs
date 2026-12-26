@@ -494,3 +494,14 @@ test("burnEgressIdentity is idempotent for an already-burned identity", () => {
     for (const [key, value] of before) state.burnedIps.set(key, value);
   }
 });
+
+test("portFromProxyUrl extracts the tunnel port from the proxy URL", () => {
+  const { portFromProxyUrl } = __test__;
+  assert.equal(portFromProxyUrl("socks5://127.0.0.1:42912"), 42912);
+  assert.equal(portFromProxyUrl("socks5://127.0.0.1:42910/"), 42910);
+  assert.equal(portFromProxyUrl("127.0.0.1:42915"), 42915);
+  assert.equal(portFromProxyUrl("http://user:pass@127.0.0.1:42911"), 42911, "credentials must not be mistaken for the port");
+  assert.equal(portFromProxyUrl(""), null);
+  assert.equal(portFromProxyUrl(null), null);
+  assert.equal(portFromProxyUrl("not a url"), null);
+});
