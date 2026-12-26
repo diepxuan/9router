@@ -254,9 +254,31 @@ export function nextFreeReset(now = Date.now()) {
 }
 
 /** When a burned identity becomes usable again. */
-export function burnedExpiresAt(identity, at = Date.now()) {
+export function burnedExpiresAt(identity, at = Date.now(), until = 0) {
+  // An explicit upstream retry-after wins: it is the exact moment the gateway
+  // said the bucket reopens. Otherwise fall back to the /64 daily reset (or a
+  // day for IPv4).
+  if (Number(until) > 0) return Number(until);
   const value = String(identity || "");
   return value.includes(":") ? nextFreeReset(at) : at + BURNED_IPV4_TTL_MS;
+}
+
+/** Parse an upstream retry-after (seconds, or an HTTP date) into an epoch ms. */
+export function parseRetryAfterMs(headers, now = Date.now()) {
+  if (!headers) return 0;
+  let raw = null;
+  try {
+    raw = typeof headers.get === "function"
+      ? headers.get("retry-after")
+      : (headers["retry-after"] ?? headers["Retry-After"] ?? null);
+  } catch { raw = null; }
+  if (raw == null) return 0;
+  const text = String(raw).trim();
+  if (!text) return 0;
+  const seconds = Number(text);
+  if (Number.isFinite(seconds) && seconds > 0) return now + Math.round(seconds * 1000);
+  const at = Date.parse(text);
+  return Number.isFinite(at) && at > now ? at : 0;
 }
 
 // In-memory state (like connectionProxy's rotation state, resets on restart).
@@ -807,7 +829,7 @@ function isBurnedIdentity(identity) {
   if (!identity) return false;
   const entry = state.burnedIps.get(identity);
   if (!entry) return false;
-  if (burnedExpiresAt(identity, entry.at) <= Date.now()) {
+  if (burnedExpiresAt(identity, entry.at, entry.until) <= Date.now()) {
     state.burnedIps.delete(identity);
     return false;
   }
@@ -815,25 +837,25 @@ function isBurnedIdentity(identity) {
 }
 
 /** Burn an egress identity so a hop never activates it again until its reset. */
-export function burnEgressIdentity(identity, reason = "free-limit", now = Date.now()) {
+export function burnEgressIdentity(identity, reason = "free-limit", now = Date.now(), until = 0) {
   const canonical = canonicalEgressIdentity(identity);
   if (!canonical) return null;
   // Already burned (and not expired): keep the original timestamp/expiry and do
   // not log or write again — the same /64 can be refused several times in one
   // request loop (pre-hop burn + outcome record).
   const existing = state.burnedIps.get(canonical);
-  if (existing && burnedExpiresAt(canonical, existing.at) > now) return canonical;
-  state.burnedIps.set(canonical, { at: now, reason });
+  if (existing && burnedExpiresAt(canonical, existing.at, existing.until) > now) return canonical;
+  state.burnedIps.set(canonical, { at: now, reason, until: Number(until) > 0 ? Number(until) : 0 });
   // Keep the map bounded: drop expired entries first, then the oldest.
   for (const [key, entry] of state.burnedIps) {
-    if (burnedExpiresAt(key, entry.at) <= now) state.burnedIps.delete(key);
+    if (burnedExpiresAt(key, entry.at, entry.until) <= now) state.burnedIps.delete(key);
   }
   while (state.burnedIps.size > 200) {
     const oldest = [...state.burnedIps.entries()].sort((a, b) => a[1].at - b[1].at)[0];
     if (!oldest) break;
     state.burnedIps.delete(oldest[0]);
   }
-  log("BURN", `burned egress identity ${canonical} (${reason}); blocked until ${new Date(burnedExpiresAt(canonical, now)).toISOString()}`);
+  log("BURN", `burned egress identity ${canonical} (${reason}); blocked until ${new Date(burnedExpiresAt(canonical, now, until)).toISOString()}`);
   // Fire-and-forget durable write; the burn set must survive a restart.
   try { void saveHealth(); } catch { /* best effort */ }
   return canonical;
@@ -845,7 +867,7 @@ export function isBurnedIp(ip, now = Date.now()) {
   if (!canonical) return false;
   const entry = state.burnedIps.get(canonical);
   if (!entry) return false;
-  return burnedExpiresAt(canonical, entry.at) > now;
+  return burnedExpiresAt(canonical, entry.at, entry.until) > now;
 }
 
 // ─── Endpoint ranking ────────────────────────────────────────────────────
@@ -1524,8 +1546,46 @@ async function doHop() {
 }
 
 // Serialize hops: concurrent 429 retries must not spawn competing wireproxies.
-export function hop() {
-  const runNext = hopChain.then(() => doHop());
+// `checkCooldown` lets the chat-hook path re-check the circuit when the queued
+// hop actually starts: a second request can pass maybeHopRetry's cooldown check
+// while another request's hop is in flight, and by the time its own hop runs
+// the circuit may already be open. The manual POST /api/warp/hop must keep
+// bypassing the cooldown, so this is opt-in.
+/** Pure gate for a queued hop: only the chat-hook path opts into the cooldown
+ *  re-check (manual POST /api/warp/hop must stay able to probe mid-cooldown). */
+/** Reserve one half-open probe slot. Returns false when the budget is spent.
+ *  Reserving before awaiting the hop keeps two concurrent 429s from spending
+ *  more than HALF_OPEN_PROBES probes. */
+export function reserveProbeSlot(counter, budget = HALF_OPEN_PROBES) {
+  if (!counter || !(Number(budget) > 0)) return false;
+  const used = Number(counter.probesUsed) || 0;
+  if (used >= Number(budget)) return false;
+  counter.probesUsed = used + 1;
+  return true;
+}
+
+/** Release a probe slot that was reserved but never spent (hop did not run). */
+export function releaseProbeSlot(counter) {
+  if (!counter) return;
+  const used = Number(counter.probesUsed) || 0;
+  if (used > 0) counter.probesUsed = used - 1;
+}
+
+export function queuedHopBlocked({ checkCooldown = false, cooldownUntil = 0, now = Date.now() } = {}) {
+  if (!checkCooldown) return null;
+  if (!(cooldownUntil > now)) return null;
+  return Math.max(0, Math.round((cooldownUntil - now) / 1000));
+}
+
+export function hop({ checkCooldown = false } = {}) {
+  const runNext = hopChain.then(async () => {
+    if (checkCooldown) loadHealth();
+    const blockedFor = queuedHopBlocked({ checkCooldown, cooldownUntil: state.cooldownUntil, now: Date.now() });
+    if (blockedFor !== null) {
+      return { ok: false, error: `cooldown active (${blockedFor}s left): skipping queued hop` };
+    }
+    return doHop();
+  });
   hopChain = runNext.catch(() => {});
   return runNext;
 }
@@ -1573,8 +1633,8 @@ export function getStatus() {
       identity,
       reason: entry.reason,
       burnedAt: new Date(entry.at).toISOString(),
-      expiresAt: new Date(burnedExpiresAt(identity, entry.at)).toISOString(),
-      expired: burnedExpiresAt(identity, entry.at) <= Date.now(),
+      expiresAt: new Date(burnedExpiresAt(identity, entry.at, entry.until)).toISOString(),
+      expired: burnedExpiresAt(identity, entry.at, entry.until) <= Date.now(),
     })),
     dataDir: getWarpDir(),
     maxHops: DEFAULT_MAX_HOPS,
@@ -1686,7 +1746,11 @@ function loadHealth() {
     if (Array.isArray(parsed?.burned)) {
       for (const entry of parsed.burned) {
         if (typeof entry?.identity === "string" && entry.identity && entry.at) {
-          state.burnedIps.set(entry.identity, { at: Number(entry.at) || 0, reason: String(entry.reason || "free-limit") });
+          state.burnedIps.set(entry.identity, {
+            at: Number(entry.at) || 0,
+            reason: String(entry.reason || "free-limit"),
+            until: Number(entry.until) || 0,
+          });
         }
       }
     }
@@ -1709,8 +1773,8 @@ function saveHealth() {
       fs.mkdirSync(dir, { recursive: true });
       const now = Date.now();
       const burned = [...state.burnedIps.entries()]
-        .filter(([identity, entry]) => burnedExpiresAt(identity, entry.at) > now)
-        .map(([identity, entry]) => ({ identity, at: entry.at, reason: entry.reason }));
+        .filter(([identity, entry]) => burnedExpiresAt(identity, entry.at, entry.until) > now)
+        .map(([identity, entry]) => ({ identity, at: entry.at, reason: entry.reason, until: entry.until || 0 }));
       fs.writeFileSync(healthPath(), JSON.stringify({
         cooldownUntil: state.cooldownUntil,
         cooldownReason: state.cooldownReason,
@@ -1740,12 +1804,12 @@ function openCircuit(logApi, reason) {
   (logApi?.warn || log)("WARP", `circuit open: ${reason}; pausing hops for ${Math.round(wait / 1000)}s (backoff level ${state.cooldownLevel})`);
 }
 
-function recordLimitedOutcome(status, logApi, { probe = false, identity = null } = {}) {
+function recordLimitedOutcome(status, logApi, { probe = false, identity = null, until = 0 } = {}) {
   loadHealth();
   // Burn the identity that just got refused so no later hop reuses its /64.
   // NOTE: this must be the identity the refused request was routed through —
   // after a hop state.lastEgressIdentity already points at the NEW tunnel.
-  if (identity) burnEgressIdentity(identity, `limit ${status ?? "?"}`);
+  if (identity) burnEgressIdentity(identity, `limit ${status ?? "?"}`, Date.now(), until);
   state.outcomes.limited += 1;
   state.outcomes.lastAt = new Date().toISOString();
   state.outcomes.lastStatus = status ?? null;
@@ -1786,11 +1850,14 @@ function recordOkOutcome() {
 export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null) {
   const decision = evaluateHopDecision(credentials, result, hopsUsed, state.epoch);
   if (!decision.shouldHop && !decision.retry) return false;
+  // The gateway sends retry-after with the free-limit 429: that is the exact
+  // moment its bucket reopens, so a burn uses it instead of the daily reset.
+  const retryAfterUntil = parseRetryAfterMs(result?.response?.headers);
   if (decision.retry) {
     (logApi?.debug || logApi?.warn || log)("WARP", `limit (${result?.status}) on ${credentials?.connectionName || "noauth"}: egress already rotated, retrying on the fresh identity`);
     // The refused request was routed through the previous identity: burn it so
     // no later hop hands its /64 out again.
-    burnEgressIdentity(routedIdentity(credentials), `limit ${result?.status ?? "?"}`);
+    burnEgressIdentity(routedIdentity(credentials), `limit ${result?.status ?? "?"}`, Date.now(), retryAfterUntil);
     return "rotated";
   }
   // Health/cooldown: do not keep creating WARP devices while the upstream free
@@ -1808,24 +1875,36 @@ export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null
   const halfOpen = state.cooldownUntil > 0;
   if (halfOpen && state.probesUsed >= HALF_OPEN_PROBES) {
     (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
-    await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity });
+    await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity, until: retryAfterUntil });
     return false;
   }
   try {
     const name = credentials?.connectionName || credentials?.connectionId || "noauth";
-    const probeLabel = halfOpen ? ` (half-open probe ${state.probesUsed + 1}/${HALF_OPEN_PROBES})` : "";
+    // Reserve the probe slot BEFORE awaiting the hop: two concurrent 429s both
+    // passing the budget check above would otherwise spend 4 probes for a
+    // budget of 3. If the reservation itself fails, the budget was consumed by
+    // the racing request — re-open the circuit instead of hopping anyway.
+    if (halfOpen && !reserveProbeSlot(state, HALF_OPEN_PROBES)) {
+      (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
+      await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity, until: retryAfterUntil });
+      return false;
+    }
+    const probeLabel = halfOpen ? ` (half-open probe ${state.probesUsed}/${HALF_OPEN_PROBES})` : "";
     (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}${probeLabel}`);
     // Burn the identity that was refused BEFORE the hop replaces it.
-    if (refusedIdentity) burnEgressIdentity(refusedIdentity, `limit ${result?.status ?? "?"}`);
-    const outcome = await hop();
-    if (outcome?.ok !== true) return false;
-    if (halfOpen) {
-      state.probesUsed += 1;
-      await saveHealth();
+    if (refusedIdentity) burnEgressIdentity(refusedIdentity, `limit ${result?.status ?? "?"}`, Date.now(), retryAfterUntil);
+    const outcome = await hop({ checkCooldown: true });
+    if (outcome?.ok !== true) {
+      // The hop did not run (e.g. the circuit opened while it was queued): give
+      // the reserved probe slot back.
+      if (halfOpen) releaseProbeSlot(state);
+      return false;
     }
-    await recordLimitedOutcome(result?.status, logApi, { identity: refusedIdentity });
+    if (halfOpen) await saveHealth();
+    await recordLimitedOutcome(result?.status, logApi, { identity: refusedIdentity, until: retryAfterUntil });
     return "hopped";
   } catch (error) {
+    if (halfOpen) releaseProbeSlot(state);
     (logApi?.warn || log)("WARP", `hop failed: ${String(error?.message || error)}`);
     return false;
   }
@@ -1877,6 +1956,10 @@ export const __test__ = {
   warpEndpointPool,
   portFromProxyUrl,
   routedIdentity,
+  parseRetryAfterMs,
+  queuedHopBlocked,
+  reserveProbeSlot,
+  releaseProbeSlot,
   validWarpEndpoint,
   DEFAULT_WARP_ENDPOINTS,
   evaluateHopDecision,

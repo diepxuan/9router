@@ -505,3 +505,106 @@ test("portFromProxyUrl extracts the tunnel port from the proxy URL", () => {
   assert.equal(portFromProxyUrl(null), null);
   assert.equal(portFromProxyUrl("not a url"), null);
 });
+
+test("a queued hop re-checks the cooldown when it actually starts", async () => {
+  const { state, loadHealth } = __test__;
+  const { hop } = warp;
+  const snapshot = state.cooldownUntil;
+  try {
+    loadHealth();
+    state.cooldownUntil = Date.now() + 60_000;
+    const outcome = await hop({ checkCooldown: true });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.error, /cooldown active .*skipping queued hop/);
+  } finally {
+    state.cooldownUntil = snapshot;
+  }
+});
+
+test("queuedHopBlocked only blocks when the caller opts in and the cooldown is live", () => {
+  const { queuedHopBlocked } = __test__;
+  const now = 10_000;
+  const live = now + 45_000;
+  // Chat-hook path: blocked, reports the remaining seconds.
+  assert.equal(queuedHopBlocked({ checkCooldown: true, cooldownUntil: live, now }), 45);
+  // Manual POST /api/warp/hop path: never blocked (it must probe mid-cooldown).
+  assert.equal(queuedHopBlocked({ checkCooldown: false, cooldownUntil: live, now }), null);
+  assert.equal(queuedHopBlocked({ cooldownUntil: live, now }), null, "default is opt-out");
+  // No live cooldown → nothing to block on either way.
+  assert.equal(queuedHopBlocked({ checkCooldown: true, cooldownUntil: now - 1, now }), null);
+  assert.equal(queuedHopBlocked({ checkCooldown: true, cooldownUntil: 0, now }), null);
+});
+
+test("parseRetryAfterMs reads seconds and HTTP dates, ignoring junk", () => {
+  const { parseRetryAfterMs } = __test__;
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  assert.equal(parseRetryAfterMs({ "retry-after": "120" }, now), now + 120_000);
+  assert.equal(parseRetryAfterMs({ "Retry-After": "30" }, now), now + 30_000);
+  assert.equal(parseRetryAfterMs({ get: (k) => (k === "retry-after" ? "60" : null) }, now), now + 60_000);
+  const iso = "Thu, 26 Dec 2026 13:05:00 GMT";
+  assert.equal(parseRetryAfterMs({ "retry-after": iso }, now), Date.parse(iso));
+  assert.equal(parseRetryAfterMs({ "retry-after": "0" }, now), 0);
+  assert.equal(parseRetryAfterMs({ "retry-after": "-5" }, now), 0);
+  assert.equal(parseRetryAfterMs({ "retry-after": "nonsense" }, now), 0);
+  assert.equal(parseRetryAfterMs({ "retry-after": "" }, now), 0);
+  assert.equal(parseRetryAfterMs(null, now), 0);
+  assert.equal(parseRetryAfterMs({}, now), 0);
+  // A date in the past is not a usable window.
+  assert.equal(parseRetryAfterMs({ "retry-after": "Thu, 01 Jan 1970 00:00:01 GMT" }, now), 0);
+});
+
+test("an explicit retry-after expiry beats the daily reset for a burned /64", () => {
+  const { burnedExpiresAt, nextFreeReset, parseRetryAfterMs } = __test__;
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const until = parseRetryAfterMs({ "retry-after": "4172" }, now);
+  assert.equal(until, now + 4_172_000);
+  // Explicit expiry wins over the /64 daily reset.
+  assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", now, until), until);
+  // Without it, the previous behaviour is preserved.
+  assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", now), nextFreeReset(now));
+  // IPv4 with an explicit expiry also honours it.
+  assert.equal(burnedExpiresAt("104.28.249.55", now, until), until);
+  assert.equal(burnedExpiresAt("104.28.249.55", now), now + 86_400_000);
+});
+
+test("a burn carrying a retry-after window expires at that instant", () => {
+  const { state, burnEgressIdentity, isBurnedIp, burnedExpiresAt } = __test__;
+  const before = new Map(state.burnedIps);
+  try {
+    state.burnedIps.clear();
+    const now = 1_000_000;
+    const until = now + 60_000;
+    burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", now, until);
+    const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
+    assert.equal(entry.until, until);
+    assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", entry.at, entry.until), until);
+    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 1_000), true);
+    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 60_000), false, "expires at the retry-after instant");
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+  }
+});
+
+test("reserveProbeSlot never hands out more than the half-open budget", () => {
+  // Regression: two concurrent 429s both passed the budget check before either
+  // incremented probesUsed, so a budget of 3 spent 4 probes (log showed 4/3).
+  const { reserveProbeSlot, releaseProbeSlot, HALF_OPEN_PROBES } = __test__;
+  const counter = { probesUsed: 0 };
+  const granted = [];
+  for (let i = 0; i < HALF_OPEN_PROBES + 5; i++) granted.push(reserveProbeSlot(counter, HALF_OPEN_PROBES));
+  assert.equal(granted.filter(Boolean).length, HALF_OPEN_PROBES);
+  assert.equal(counter.probesUsed, HALF_OPEN_PROBES);
+  // A slot released (hop never ran) can be reserved once more — and only once.
+  releaseProbeSlot(counter);
+  assert.equal(counter.probesUsed, HALF_OPEN_PROBES - 1);
+  assert.equal(reserveProbeSlot(counter, HALF_OPEN_PROBES), true);
+  assert.equal(reserveProbeSlot(counter, HALF_OPEN_PROBES), false);
+  assert.equal(counter.probesUsed, HALF_OPEN_PROBES);
+  // Releasing at zero is a no-op, never negative.
+  const empty = { probesUsed: 0 };
+  releaseProbeSlot(empty);
+  assert.equal(empty.probesUsed, 0);
+  releaseProbeSlot(null);
+  assert.equal(reserveProbeSlot(null), false);
+});
