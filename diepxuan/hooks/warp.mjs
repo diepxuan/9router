@@ -141,6 +141,31 @@ export default [
     ]
   },
   {
+    "file": "open-sse/executors/opencode.js",
+    "edits": [
+      {
+        "find": "  const native = nativeSession(headers);\n  if (native) return native;\n",
+        "mode": "replace",
+        "insert": "  const native = nativeSession(headers);\n  // diepxuan: upstream meters the free lane per x-opencode-session affinity\n  // (issue #76178) and neither the OpenCode desktop nor the CLI re-mints after\n  // a 429, so a native session that was refused stays blocked forever. A\n  // session retired by the 429 handler below is replaced here instead, and a\n  // WARP egress hop (warpEpoch > 0) swaps the id for one metered against the\n  // fresh egress instead of replaying the burnt session on it.\n  if (native) {\n    const retired = retiredSessionId(native);\n    if (retired) return retired;\n    const epoch = Number(credentials?.providerSpecificData?.warpEpoch) || 0;\n    return epoch > 0 ? epochScopedNativeSession(native, epoch) : native;\n  }\n"
+      },
+      {
+        "find": "function bodyHasSessionHints(body) {\n",
+        "mode": "before",
+        "insert": "// diepxuan: x-opencode-session ids retired after a 429, mapped to the fresh\n// session that replaces them. Keyed by the retired id; the mapping advances\n// when its own replacement is refused too. Bounded + TTL-expired like the\n// other session stores.\nconst retiredOpencodeSessions = new Map();\nconst MAX_RETIRED_SESSIONS = 1000;\n\nfunction retiredSessionId(sessionId) {\n  const entry = retiredOpencodeSessions.get(sessionId);\n  if (!entry) return null;\n  if (Date.now() - entry.lastUsed > MEMORY_CONFIG.sessionTtlMs) {\n    retiredOpencodeSessions.delete(sessionId);\n    return null;\n  }\n  entry.lastUsed = Date.now();\n  return entry.sessionId;\n}\n\nfunction retireOpencodeSession(sessionId) {\n  for (const entry of retiredOpencodeSessions.values()) {\n    if (entry.sessionId === sessionId) {\n      // The replacement was refused too: advance the mapping to a newer one.\n      entry.sessionId = generateSessionId();\n      entry.lastUsed = Date.now();\n      return entry.sessionId;\n    }\n  }\n  const existing = retiredOpencodeSessions.get(sessionId);\n  if (existing) {\n    existing.sessionId = generateSessionId();\n    existing.lastUsed = Date.now();\n    return existing.sessionId;\n  }\n  const entry = { sessionId: generateSessionId(), lastUsed: Date.now() };\n  if (retiredOpencodeSessions.size >= MAX_RETIRED_SESSIONS) {\n    retiredOpencodeSessions.delete(retiredOpencodeSessions.keys().next().value);\n  }\n  retiredOpencodeSessions.set(sessionId, entry);\n  return entry.sessionId;\n}\n\n// diepxuan: after a WARP egress hop the client-supplied native session was\n// metered against the burnt egress, so give the hop a session id of its own\n// (memoized per epoch) instead of replaying the burnt one on the fresh egress.\nconst nativeSessionEpochs = new Map();\nconst MAX_NATIVE_SESSION_EPOCHS = 1000;\n\nfunction epochScopedNativeSession(sessionId, epoch) {\n  const key = `${sessionId}:w${epoch}`;\n  const existing = nativeSessionEpochs.get(key);\n  if (existing) {\n    if (Date.now() - existing.lastUsed <= MEMORY_CONFIG.sessionTtlMs) {\n      existing.lastUsed = Date.now();\n      return existing.sessionId;\n    }\n    nativeSessionEpochs.delete(key);\n  }\n  const entry = { sessionId: generateSessionId(), lastUsed: Date.now() };\n  if (nativeSessionEpochs.size >= MAX_NATIVE_SESSION_EPOCHS) {\n    nativeSessionEpochs.delete(nativeSessionEpochs.keys().next().value);\n  }\n  nativeSessionEpochs.set(key, entry);\n  return entry.sessionId;\n}\n\n"
+      },
+      {
+        "find": "    for (let attempt = 1; ; attempt++) {\n      const result = await run();\n",
+        "mode": "replace",
+        "insert": "    let sessionRetiredOn429 = false;\n    for (let attempt = 1; ; attempt++) {\n      const result = await run();\n"
+      },
+      {
+        "find": "      if (rejection === \"session\") {\n        // A client-supplied native session is not ours to replace; this only\n        // drops ids we minted, so the next request starts on a fresh one.\n        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {\n          args.log?.debug?.(\"SESSION\", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);\n        }\n        return result;\n      }\n",
+        "mode": "replace",
+        "insert": "      if (rejection === \"session\") {\n        // A client-supplied native session is not ours to replace; this only\n        // drops ids we minted, so the next request starts on a fresh one.\n        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {\n          args.log?.debug?.(\"SESSION\", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);\n          return result;\n        }\n        // diepxuan: the OpenCode desktop/CLI does not mint a new session on a\n        // 429 (upstream #76178), so a refused native x-opencode-session stays\n        // blocked. Retire it (the mapping is reused by later requests that\n        // still carry the old id) and replay the same request on the fresh\n        // one once. A 403 is a tier gate, not a spent session; a credential\n        // without 9router routing metadata is a bare unit fixture.\n        if (\n          Number(result.response?.status) === 429\n          && credentials?.providerSpecificData\n          && nativeSession(credentials?.rawHeaders || {})\n        ) {\n          credentials[SESSION_FIELD] = retireOpencodeSession(nativeSession(credentials?.rawHeaders || {}) || credentials[SESSION_FIELD]);\n          if (sessionRetiredOn429) return result;\n          sessionRetiredOn429 = true;\n          args.log?.debug?.(\"SESSION\", \"OpenCode 429: minted a fresh x-opencode-session, replaying the request\");\n          result.response.body?.cancel?.().catch?.(() => {});\n          continue;\n        }\n        return result;\n      }\n"
+      }
+    ]
+  },
+  {
     "file": "src/lib/db/repos/proxyPoolsRepo.js",
     "edits": [
       {

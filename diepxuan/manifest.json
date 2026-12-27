@@ -77,7 +77,8 @@
         "diepxuan/scripts/dev.sh",
         "next.config.mjs",
         "scripts/sync.sh",
-        "diepxuan/docs/UPDATE-2026-12-26.md"
+        "diepxuan/docs/UPDATE-2026-12-26.md",
+        "diepxuan/docs/UPDATE-2026-12-27.md"
       ]
     },
     {
@@ -169,7 +170,8 @@
         "open-sse/diepxuan/warp/index.js",
         "tests/unit/warp-hop.test.mjs",
         "src/app/api/warp/status/route.js",
-        "src/app/api/warp/hop/route.js"
+        "src/app/api/warp/hop/route.js",
+        "tests/unit/opencode-session-mint-on-429.test.js"
       ],
       "documentedFiles": [
         "src/lib/network/connectionProxy.js",
