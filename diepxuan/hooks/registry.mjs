@@ -80,7 +80,7 @@ export default [
       {
         "find": "  serverExternalPackages: [\"better-sqlite3\", \"sql.js\", \"node:sqlite\", \"bun:sqlite\", \"open\", \"@aws-sdk/credential-providers\", \"wreq-js\", \"undici\"],\n",
         "mode": "after",
-        "insert": "  allowedDevOrigins: [\"localhost\", \"9router.diepxuan.corp\", \"10.0.0.101\"],\n"
+        "insert": "  allowedDevOrigins: [\"localhost\", \"9router.diepxuan.corp\", \"9router.diepxuan.io.vn\", \"10.0.0.101\"],\n"
       }
     ]
   },
