@@ -170,62 +170,25 @@ const DAILY_RESET_OFFSET_MS = 3_900_000;
 // IPv4 burns expire after a day; IPv6 /64 burns last until the daily reset.
 const BURNED_IPV4_TTL_MS = DAY_MS;
 
-function parseIpv4(text) {
-  const parts = String(text || "").split(".");
-  if (parts.length !== 4) return null;
-  const out = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    out.push(n);
-  }
-  return out;
-}
-
+/** Parse an IPv6 literal into 8 groups (null when invalid). Node's own parser
+ *  normalises the text, so there is no hand-written grammar to maintain. */
 function parseIpv6(text) {
   const raw = String(text || "").trim().replace(/^\[|\]$/g, "").split("%")[0];
-  if (!raw.includes(":")) return null;
-  let normalized = raw;
-  if (normalized.includes(".")) {
-    const lastColon = normalized.lastIndexOf(":");
-    const v4 = parseIpv4(normalized.slice(lastColon + 1));
-    if (!v4) return null;
-    normalized = `${normalized.slice(0, lastColon + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
-  }
-  const dbl = normalized.indexOf("::");
-  if (dbl !== -1 && normalized.indexOf("::", dbl + 2) !== -1) return null;
-  const groups = (value) => (value === "" ? [] : value.split(":"));
-  const okGroups = (list) => list.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g));
-  let head, tail;
-  if (dbl === -1) {
-    head = groups(normalized);
-    tail = [];
-    if (!okGroups(head) || head.length !== 8) return null;
-  } else {
-    head = groups(normalized.slice(0, dbl));
-    tail = groups(normalized.slice(dbl + 2));
-    if (!okGroups(head) || !okGroups(tail)) return null;
-    if (head.length + tail.length >= 8) return null;
-  }
+  if (!net.isIPv6(raw)) return null;
+  let host;
+  try { host = new URL(`http://[${raw}]`).hostname.replace(/^\[|\]$/g, ""); } catch { return null; }
+  const [head, tail] = host.includes("::")
+    ? host.split("::").map((part) => (part ? part.split(":") : []))
+    : [host.split(":"), []];
   const zeros = new Array(8 - head.length - tail.length).fill("0");
-  return [...head, ...zeros, ...tail].map((g) => parseInt(g, 16));
+  return [...head, ...zeros, ...tail].map((group) => parseInt(group, 16));
 }
 
-function formatIpv6(groups) {
-  const hex = groups.map((g) => g.toString(16));
-  let bestStart = -1;
-  let bestLen = 0;
-  for (let i = 0; i < groups.length; ) {
-    if (groups[i] !== 0) { i += 1; continue; }
-    let end = i;
-    while (end < groups.length && groups[end] === 0) end += 1;
-    const len = end - i;
-    if (len >= 2 && len > bestLen) { bestStart = i; bestLen = len; }
-    i = end;
-  }
-  if (bestStart === -1) return hex.join(":");
-  return `${hex.slice(0, bestStart).join(":")}::${hex.slice(bestStart + bestLen).join(":")}`;
+/** Compress the /64 prefix: a burn identity always ends in "::". */
+function formatIpv6(prefix) {
+  let end = prefix.length;
+  while (end > 0 && prefix[end - 1] === 0) end -= 1;
+  return `${prefix.slice(0, end).map((group) => group.toString(16)).join(":")}::`;
 }
 
 /**
@@ -237,15 +200,14 @@ function formatIpv6(groups) {
 export function canonicalEgressIdentity(ip) {
   const value = String(ip == null ? "" : ip).trim().replace(/^\[|\]$/g, "");
   if (!value) return "";
-  const v4 = parseIpv4(value);
-  if (v4) return v4.join(".");
+  if (net.isIPv4(value)) return value;
   const v6 = parseIpv6(value);
   if (!v6) return "";
   // IPv4-mapped IPv6 → treat as IPv4 instead of collapsing into ::/64.
   if (v6.slice(0, 5).every((g) => g === 0) && v6[5] === 0xffff) {
     return `${v6[6] >> 8}.${v6[6] & 0xff}.${v6[7] >> 8}.${v6[7] & 0xff}`;
   }
-  return formatIpv6([...v6.slice(0, 4), 0, 0, 0, 0]);
+  return formatIpv6(v6.slice(0, 4));
 }
 
 /** The next Cloudflare WARP daily free-pool reset (~00:00-01:05 UTC). */
@@ -634,25 +596,39 @@ function parseHttpResponse(buffer) {
 }
 
 /**
- * POST the WARP registration payload through a SOCKS5 proxy using node's own
- * TLS stack (no shelling out to curl). Resolves to { status, body }.
+ * One HTTPS request through a SOCKS5 port using node's own TLS stack (no
+ * shelling out to curl): greets the proxy, opens TLS to `host:443`, sends a
+ * single HTTP/1.1 request and resolves to { status, headers, body }.
+ *
+ * Both the WARP registration POST and the Cloudflare trace GET share this state
+ * machine; only method, path and headers differ.
  */
-export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPath = WARP_REG_PATH, headers = {}, body = "", timeoutMs = REGISTER_TIMEOUT_MS }) {
+function socks5Http({
+  socksPort,
+  host,
+  method = "GET",
+  reqPath = "/",
+  headers = {},
+  body = "",
+  timeoutMs = 4000,
+  defaultHeaders = [],
+}) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket?.destroy(); } catch { /* ignore */ }
-      fn(value);
-    };
-    const timer = setTimeout(() => finish(reject, new Error("registration request timed out")), timeoutMs);
     let socket;
     let tlsSocket;
     let stage = 0;
     let s5buf = Buffer.alloc(0);
     const chunks = [];
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { tlsSocket?.destroy(); } catch { /* ignore */ }
+      try { socket?.destroy(); } catch { /* ignore */ }
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error("SOCKS request timed out")), timeoutMs);
 
     socket = net.connect({ host: "127.0.0.1", port: socksPort });
     socket.on("error", (e) => finish(reject, e));
@@ -671,13 +647,12 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
       if (stage === 1 && s5buf.length >= 2) {
         if (s5buf[0] !== 0x05 || s5buf[1] !== 0x00) return finish(reject, new Error("SOCKS5 auth rejected"));
         s5buf = s5buf.subarray(2);
-        const req = Buffer.concat([
+        stage = 2;
+        socket.write(Buffer.concat([
           Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
           hostBuf,
           Buffer.from([443 >> 8, 443 & 0xff]),
-        ]);
-        stage = 2;
-        socket.write(req);
+        ]));
       }
       if (stage === 2 && s5buf.length >= 4) {
         if (s5buf[0] !== 0x05) return finish(reject, new Error("bad SOCKS5 reply version"));
@@ -691,6 +666,7 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
         startTls();
       }
     });
+
     const startTls = () => {
       tlsSocket = tls.connect({
         socket,
@@ -701,20 +677,16 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
         stage = 4;
         const bodyBuf = Buffer.from(body, "utf8");
         const head = [
-          `POST ${reqPath} HTTP/1.1`,
+          `${method} ${reqPath} HTTP/1.1`,
           `Host: ${host}`,
-          "Content-Type: application/json",
-          `Content-Length: ${bodyBuf.length}`,
-          "User-Agent: okhttp/3.12.1",
-          "CF-Client-Version: a-6.11-2223",
-          "Accept: application/json",
+          ...defaultHeaders,
           ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
           "Connection: close",
           "",
           "",
         ].join("\r\n");
         tlsSocket.write(head);
-        tlsSocket.write(bodyBuf);
+        if (bodyBuf.length) tlsSocket.write(bodyBuf);
       });
       tlsSocket.on("data", (d) => chunks.push(d));
       tlsSocket.on("end", () => {
@@ -727,71 +699,38 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
   });
 }
 
-/**
- * GET a small HTTPS resource through a SOCKS5 port (node TLS, no curl). Used
- * for the Cloudflare trace proof that the egress really is WARP and which IP it
- * leaves from. Resolves to { status, body }.
- */
-export function httpsGetViaSocks5({ socksPort, host = "www.cloudflare.com", reqPath = "/cdn-cgi/trace", timeoutMs = 4000 }) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let socket = null;
-    let tlsSocket = null;
-    const timer = setTimeout(() => finish(reject, new Error("trace request timed out")), timeoutMs);
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { tlsSocket?.destroy(); } catch { /* ignore */ }
-      try { socket?.destroy(); } catch { /* ignore */ }
-      fn(value);
-    };
-    let stage = 0, s5buf = Buffer.alloc(0);
-    const chunks = [];
-    socket = net.connect({ host: "127.0.0.1", port: socksPort });
-    socket.on("error", (e) => finish(reject, e));
-    socket.on("connect", () => { stage = 1; socket.write(Buffer.from([0x05, 0x01, 0x00])); });
-    const hostBuf = Buffer.from(host, "utf8");
-    socket.on("data", (chunk) => {
-      if (stage === 4) return;
-      s5buf = Buffer.concat([s5buf, chunk]);
-      if (stage === 1 && s5buf.length >= 2) {
-        if (s5buf[0] !== 0x05 || s5buf[1] !== 0x00) return finish(reject, new Error("SOCKS5 auth rejected"));
-        s5buf = s5buf.subarray(2);
-        stage = 2;
-        socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, Buffer.from([443 >> 8, 443 & 0xff])]));
-      }
-      if (stage === 2 && s5buf.length >= 4) {
-        if (s5buf[0] !== 0x05) return finish(reject, new Error("bad SOCKS5 reply version"));
-        if (s5buf[1] !== 0x00) return finish(reject, new Error(`SOCKS5 connect failed (rep ${s5buf[1]})`));
-        const atyp = s5buf[3];
-        const addrLen = atyp === 0x01 ? 4 : atyp === 0x04 ? 16 : 1 + s5buf[4];
-        const total = 4 + addrLen + 2;
-        if (s5buf.length < total) return;
-        s5buf = s5buf.subarray(total);
-        stage = 3;
-        tlsSocket = tls.connect({ socket, servername: host, ALPNProtocols: ["http/1.1"], rejectUnauthorized: true }, () => {
-          stage = 4;
-          tlsSocket.write([
-            `GET ${reqPath} HTTP/1.1`,
-            `Host: ${host}`,
-            "Accept: text/plain",
-            "Connection: close",
-            "",
-            "",
-          ].join("\r\n"));
-        });
-        tlsSocket.on("data", (d) => chunks.push(d));
-        tlsSocket.on("end", () => {
-          try {
-            finish(resolve, parseHttpResponse(Buffer.concat(chunks)));
-          } catch (e) { finish(reject, e); }
-        });
-        tlsSocket.on("error", (e) => finish(reject, e));
-      }
-    });
+/** POST the WARP registration payload through a SOCKS5 proxy. */
+export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPath = WARP_REG_PATH, body = "", timeoutMs = REGISTER_TIMEOUT_MS }) {
+  const bodyBuf = Buffer.from(body, "utf8");
+  return socks5Http({
+    socksPort,
+    host,
+    method: "POST",
+    reqPath,
+    body,
+    timeoutMs,
+    defaultHeaders: [
+      "Content-Type: application/json",
+      `Content-Length: ${bodyBuf.length}`,
+      "User-Agent: okhttp/3.12.1",
+      "CF-Client-Version: a-6.11-2223",
+      "Accept: application/json",
+    ],
   });
 }
+
+/** GET a small HTTPS resource through a SOCKS5 port (Cloudflare trace). */
+export function httpsGetViaSocks5({ socksPort, host = "www.cloudflare.com", reqPath = "/cdn-cgi/trace", timeoutMs = 4000 }) {
+  return socks5Http({
+    socksPort,
+    host,
+    method: "GET",
+    reqPath,
+    timeoutMs,
+    defaultHeaders: ["Accept: text/plain"],
+  });
+}
+
 
 /**
  * Read the Cloudflare trace through a SOCKS5 port and extract the egress
@@ -915,19 +854,18 @@ function buildRegisterPayload(publicKey) {
   });
 }
 
-function registerDirect(publicKey) {
+/** POST the registration payload to a WARP API origin or relay endpoint. */
+function postRegister({ transport = https, host, port, path: reqPath, headers, body }) {
   return new Promise((resolve, reject) => {
-    const body = buildRegisterPayload(publicKey);
-    const req = https.request({
-      host: WARP_REG_API,
-      path: WARP_REG_PATH,
+    const req = transport.request({
+      host,
+      ...(port ? { port } : {}),
+      path: reqPath,
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(body),
-        "User-Agent": "okhttp/3.12.1",
-        "CF-Client-Version": "a-6.11-2223",
-        Accept: "application/json",
+        ...headers,
       },
       timeout: REGISTER_TIMEOUT_MS,
     }, (res) => {
@@ -941,33 +879,27 @@ function registerDirect(publicKey) {
   });
 }
 
-function registerViaRelay(relayUrl, publicKey) {
-  return new Promise((resolve, reject) => {
-    const body = buildRegisterPayload(publicKey);
-    const url = new URL(relayUrl);
-    const transport = url.protocol === "https:" ? https : http;
-    const req = transport.request({
-      host: url.hostname,
-      port: url.port || (url.protocol === "https:" ? 443 : 80),
-      path: url.pathname || "/",
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body),
-        "x-relay-target": `https://${WARP_REG_API}`,
-        "x-relay-path": WARP_REG_PATH,
-      },
-      timeout: REGISTER_TIMEOUT_MS,
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (d) => chunks.push(d));
-      res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
-    });
-    req.on("timeout", () => req.destroy(new Error("relay registration timeout")));
-    req.on("error", reject);
-    req.end(body);
+function registerDirect(publicKey) {
+  return postRegister({
+    host: WARP_REG_API,
+    path: WARP_REG_PATH,
+    headers: { "User-Agent": "okhttp/3.12.1", "CF-Client-Version": "a-6.11-2223", Accept: "application/json" },
+    body: buildRegisterPayload(publicKey),
   });
 }
+
+function registerViaRelay(relayUrl, publicKey) {
+  const url = new URL(relayUrl);
+  return postRegister({
+    transport: url.protocol === "https:" ? https : http,
+    host: url.hostname,
+    port: url.port || (url.protocol === "https:" ? 443 : 80),
+    path: url.pathname || "/",
+    headers: { "x-relay-target": `https://${WARP_REG_API}`, "x-relay-path": WARP_REG_PATH },
+    body: buildRegisterPayload(publicKey),
+  });
+}
+
 
 // node:http is only needed for plain-http relay URLs.
 async function registerDevice(publicKey, via) {
@@ -1144,20 +1076,6 @@ function retireTunnel(port, graceMs = GRACE_MS) {
   if (tunnel.retireTimer.unref) tunnel.retireTimer.unref();
 }
 
-function pickFreePort(preferred = null) {
-  if (preferred && !state.tunnels.has(preferred)) return preferred;
-  for (const port of PORTS) {
-    if (!state.tunnels.has(port)) return port;
-  }
-  // All slots busy: drain the oldest retiring tunnel immediately.
-  const oldest = state.draining[0];
-  if (oldest) {
-    killTunnel(oldest);
-    return oldest;
-  }
-  return null;
-}
-
 // Reserve distinct free ports for a parallel race. `state.tunnels` only lists
 // already-spawned tunnels, so reservations must be tracked locally.
 function reservePorts(count, preferred = null) {
@@ -1208,9 +1126,11 @@ function routedIdentity(credentials) {
   return active?.identity || state.lastEgressIdentity || null;
 }
 
-function attempt_token_cancel(attempts, winnerPort) {
+/** Cancel race losers. `cancelled` must be set BEFORE killTunnel: a loser still
+ *  awaiting ensureBin/reclaimPort reads the token and must not spawn a child. */
+function cancelAttempts(attempts, keepPort = null) {
   for (const attempt of attempts) {
-    if (attempt.port === winnerPort) continue;
+    if (attempt.port === keepPort) continue;
     attempt.token.cancelled = true;
     killTunnel(attempt.port);
   }
@@ -1257,7 +1177,6 @@ async function spawnTunnelOn(port, endpoint, token = null) {
     retiring: false,
     retireTimer: null,
     identity: null,
-    ip: null,
   };
   state.tunnels.set(port, tunnel);
   state.lastEndpoint = endpoint;
@@ -1311,15 +1230,13 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
     const settled = await new Promise((resolve) => {
       let pending = attempts.length;
       let done = false;
-      const results = [];
       const finish = (winner) => {
         if (done) return;
         done = true;
-        resolve({ winner, results });
+        resolve({ winner });
       };
       for (const attempt of attempts) {
         spawnTunnelOn(attempt.port, attempt.endpoint, attempt.token).then((ok) => {
-          results.push({ ...attempt, ok });
           if (ok) finish({ ...attempt, ok: true });
           else if (--pending === 0) finish(null);
         });
@@ -1330,31 +1247,20 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
       const tunnel = state.tunnels.get(settled.winner.port) || null;
       if (tunnel) {
         // Keep the winner; drop every other tunnel started for this race.
-        // Cancelling the token covers a loser still awaiting ensureBin, which
-        // killTunnel alone would miss (nothing registered yet → leaked child).
-        for (const attempt of attempts) {
-          if (attempt.port === settled.winner.port) continue;
-          attempt.token.cancelled = true;
-          killTunnel(attempt.port);
-        }
+        cancelAttempts(attempts, settled.winner.port);
         // Readiness proof (LarpCode): the tunnel is only proven usable once a
         // TLS request through it reports warp=on with an exit IP. A tunnel that
         // cannot fetch the trace is treated as a failed attempt.
         const proof = await probeEgressIdentity(settled.winner.port, { timeoutMs: 4000 });
         if (!proof || proof.warp !== "on") {
           noteEndpointResult(settled.winner.endpoint, false);
-          attempt_token_cancel(attempts, settled.winner.port);
-          killTunnel(settled.winner.port);
+          cancelAttempts(attempts);
           winners.push(`${settled.winner.endpoint} (no trace)`);
           continue;
         }
         state.lastIp = proof.ip;
         state.lastEgressIdentity = proof.identity || null;
         tunnel.identity = proof.identity || null;
-        tunnel.ip = proof.ip || null;
-        if (state.endpointStats.has(settled.winner.endpoint)) {
-          state.endpointStats.get(settled.winner.endpoint).lastAt = Date.now();
-        }
         const rankedPool = warpEndpointPool();
         const idx = rankedPool.indexOf(settled.winner.endpoint);
         endpointCursor = idx >= 0 ? (idx + 1) % rankedPool.length : endpointCursor;
@@ -1364,17 +1270,11 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
       }
       // The child exited (or was retired) between the probe and here: treat the
       // attempt as failed and keep trying the remaining endpoints.
-      for (const attempt of attempts) {
-        attempt.token.cancelled = true;
-        killTunnel(attempt.port);
-      }
+      cancelAttempts(attempts);
       winners.push(`${settled.winner.endpoint} (exited)`);
       continue;
     }
-    for (const attempt of attempts) {
-      attempt.token.cancelled = true;
-      killTunnel(attempt.port);
-    }
+    cancelAttempts(attempts);
     winners.push(attempts.map((a) => a.endpoint).join(","));
   }
 
@@ -1551,14 +1451,6 @@ async function doHop() {
   return last;
 }
 
-// Serialize hops: concurrent 429 retries must not spawn competing wireproxies.
-// `checkCooldown` lets the chat-hook path re-check the circuit when the queued
-// hop actually starts: a second request can pass maybeHopRetry's cooldown check
-// while another request's hop is in flight, and by the time its own hop runs
-// the circuit may already be open. The manual POST /api/warp/hop must keep
-// bypassing the cooldown, so this is opt-in.
-/** Pure gate for a queued hop: only the chat-hook path opts into the cooldown
- *  re-check (manual POST /api/warp/hop must stay able to probe mid-cooldown). */
 /** Reserve one half-open probe slot. Returns false when the budget is spent.
  *  Reserving before awaiting the hop keeps two concurrent 429s from spending
  *  more than HALF_OPEN_PROBES probes. */
@@ -1577,12 +1469,20 @@ export function releaseProbeSlot(counter) {
   if (used > 0) counter.probesUsed = used - 1;
 }
 
+/** Pure gate for a queued hop: only the chat-hook path opts into the cooldown
+ *  re-check (manual POST /api/warp/hop must stay able to probe mid-cooldown). */
 export function queuedHopBlocked({ checkCooldown = false, cooldownUntil = 0, now = Date.now() } = {}) {
   if (!checkCooldown) return null;
   if (!(cooldownUntil > now)) return null;
   return Math.max(0, Math.round((cooldownUntil - now) / 1000));
 }
 
+// Serialize hops: concurrent 429 retries must not spawn competing wireproxies.
+// `checkCooldown` lets the chat-hook path re-check the circuit when the queued
+// hop actually starts: a second request can pass maybeHopRetry's cooldown check
+// while another request's hop is in flight, and by the time its own hop runs
+// the circuit may already be open. The manual POST /api/warp/hop must keep
+// bypassing the cooldown, so this is opt-in.
 export function hop({ checkCooldown = false } = {}) {
   const runNext = hopChain.then(async () => {
     if (checkCooldown) loadHealth();
@@ -1879,17 +1779,12 @@ export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null
   // rejected, re-open with the next backoff level.
   const refusedIdentity = routedIdentity(credentials);
   const halfOpen = state.cooldownUntil > 0;
-  if (halfOpen && state.probesUsed >= HALF_OPEN_PROBES) {
-    (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
-    await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity, until: retryAfterUntil });
-    return false;
-  }
   try {
     const name = credentials?.connectionName || credentials?.connectionId || "noauth";
     // Reserve the probe slot BEFORE awaiting the hop: two concurrent 429s both
-    // passing the budget check above would otherwise spend 4 probes for a
-    // budget of 3. If the reservation itself fails, the budget was consumed by
-    // the racing request — re-open the circuit instead of hopping anyway.
+    // passing the budget check would otherwise spend 4 probes for a budget of 3.
+    // If the reservation itself fails, the racing request consumed the budget —
+    // re-open the circuit instead of hopping anyway.
     if (halfOpen && !reserveProbeSlot(state, HALF_OPEN_PROBES)) {
       (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
       await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity, until: retryAfterUntil });
@@ -1939,29 +1834,20 @@ export const __test__ = {
   BINARIES,
   WARP_ENDPOINTS,
   PORTS,
-  RACE_WIDTH,
   reservePorts,
   parseWireproxyProcesses,
-  getWarpDir,
-  accountPath,
-  profilePath,
   parseWireguardProfile,
   profileFromRegistration,
   buildWireproxyConfig,
   generateX25519Keypair,
   extractFromTarGz,
-  socksProbe,
-  httpsGetViaSocks5,
-  probeEgressIdentity,
   canonicalEgressIdentity,
   nextFreeReset,
   burnedExpiresAt,
   burnEgressIdentity,
   isBurnedIp,
   rankWarpEndpoints,
-  warpEndpointPool,
   portFromProxyUrl,
-  routedIdentity,
   parseRetryAfterMs,
   queuedHopBlocked,
   reserveProbeSlot,

@@ -7,7 +7,7 @@
 // behind 9router keeps sending the same native x-opencode-session header, so
 // the router must retire the refused session and replay the same request once
 // with a freshly minted one.
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 /** Records the session each upstream attempt actually used (captured at call
  *  time, because the executor mutates the shared credentials object on retry). */
@@ -55,33 +55,35 @@ function script(...entries) {
   capture.responses = entries.slice();
 }
 
-async function run(executor, log, credentials) {
-  const pending = executor.execute({
+/** A 429 FreeUsageLimitError takes the "session" branch, never the overload
+ *  backoff, so the executor resolves without timers. */
+function run(executor, log, credentials) {
+  return executor.execute({
     model: "deepseek-v4.1-flash-free",
     body: { messages: [{ role: "user", content: "say OK" }] },
     stream: true,
     credentials,
     log,
   });
-  await vi.advanceTimersByTimeAsync(60_000);
-  return pending;
 }
 
-describe("OpenCode 429 session re-mint (fork)", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
+function prepare(executor, native, providerSpecificData) {
+  return executor.prepareRequestCredentials({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    credentials: { rawHeaders: { "x-opencode-session": native }, providerSpecificData },
+  })._opencodeSession;
+}
 
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+const CREDENTIALS = (native) => ({
+  rawHeaders: { "x-opencode-session": native },
+  providerSpecificData: {},
+});
+
+describe("OpenCode 429 session re-mint (fork)", () => {
 
   it("retires a refused native session, mints a fresh one and replays the request", async () => {
     const native = "ses_0123456789abABCDEFGHIJKLMN";
-    const credentials = {
-      rawHeaders: { "x-opencode-session": native },
-      providerSpecificData: { connectionProxyPoolType: "warp" },
-    };
+    const credentials = { rawHeaders: { "x-opencode-session": native }, providerSpecificData: { connectionProxyPoolType: "warp" } };
     script(upstream(429, FREE_USAGE), upstream(200, "data: ok\n\n"));
     const log = { debug: vi.fn() };
 
@@ -97,10 +99,7 @@ describe("OpenCode 429 session re-mint (fork)", () => {
 
   it("keeps the retired -> replacement mapping for later requests carrying the old id", async () => {
     const native = "ses_fedcba987654ZYXWVUTSRQPONM";
-    const credentials = {
-      rawHeaders: { "x-opencode-session": native },
-      providerSpecificData: {},
-    };
+    const credentials = CREDENTIALS(native);
     script(
       upstream(429, FREE_USAGE),
       upstream(200, "data: ok\n\n"),
@@ -122,10 +121,7 @@ describe("OpenCode 429 session re-mint (fork)", () => {
 
   it("replays at most once when the freshly minted session is refused too", async () => {
     const native = "ses_111111111111AAAAAAAAAAAAAA";
-    const credentials = {
-      rawHeaders: { "x-opencode-session": native },
-      providerSpecificData: {},
-    };
+    const credentials = CREDENTIALS(native);
     script(upstream(429, FREE_USAGE), upstream(429, FREE_USAGE));
 
     const result = await run(new OpenCodeExecutor("opencode", {}), undefined, credentials);
@@ -138,10 +134,7 @@ describe("OpenCode 429 session re-mint (fork)", () => {
 
   it("does not replay a 403 tier gate", async () => {
     const native = "ses_222222222222BBBBBBBBBBBBBB";
-    const credentials = {
-      rawHeaders: { "x-opencode-session": native },
-      providerSpecificData: {},
-    };
+    const credentials = CREDENTIALS(native);
     script(upstream(403, '{"error":{"type":"FreeTierError"}}'));
 
     const result = await run(new OpenCodeExecutor("opencode", {}), undefined, credentials);
@@ -150,6 +143,9 @@ describe("OpenCode 429 session re-mint (fork)", () => {
     expect(capture.sessions).toEqual([native]);
   });
 
+  // Mirrors tests/unit/opencode-overload-retry.test.js "never touches a
+  // client-supplied native session"; kept here to lock the fork gate even if an
+  // upstream rebase drops that test.
   it("leaves a bare credential (no routing metadata) untouched, like upstream", async () => {
     const native = "ses_333333333333CCCCCCCCCCCCCC";
     const credentials = { rawHeaders: { "x-opencode-session": native } };
@@ -162,27 +158,13 @@ describe("OpenCode 429 session re-mint (fork)", () => {
 
   it("keeps a native session as-is on the first egress (warpEpoch 0)", () => {
     const native = "ses_444444444444DDDDDDDDDDDDDD";
-    const executor = new OpenCodeExecutor("opencode", {});
-    const prepared = executor.prepareRequestCredentials({
-      body: { messages: [{ role: "user", content: "hi" }] },
-      credentials: {
-        rawHeaders: { "x-opencode-session": native },
-        providerSpecificData: { connectionProxyPoolType: "warp", warpEpoch: 0 },
-      },
-    });
-    expect(prepared._opencodeSession).toBe(native);
+    expect(prepare(new OpenCodeExecutor("opencode", {}), native, { connectionProxyPoolType: "warp", warpEpoch: 0 })).toBe(native);
   });
 
   it("swaps a native session for a fresh epoch-scoped id after a WARP egress hop", () => {
     const native = "ses_555555555555EEEEEEEEEEEEEE";
     const executor = new OpenCodeExecutor("opencode", {});
-    const forEpoch = (warpEpoch) => executor.prepareRequestCredentials({
-      body: { messages: [{ role: "user", content: "hi" }] },
-      credentials: {
-        rawHeaders: { "x-opencode-session": native },
-        providerSpecificData: { connectionProxyPoolType: "warp", warpEpoch },
-      },
-    })._opencodeSession;
+    const forEpoch = (warpEpoch) => prepare(executor, native, { connectionProxyPoolType: "warp", warpEpoch });
 
     const hopped = forEpoch(1);
     expect(hopped).toMatch(/^ses_/);

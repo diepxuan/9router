@@ -191,7 +191,7 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Blue-green tunnel: 6 slot cổng (mặc định 42910-42915), hop dựng tunnel mới trên cổng khác rồi đổi active port, cổng cũ giữ 60s cho request đang bay; race tối đa 3 endpoint song song (162.159.192.1:1701/4500, .2:1701, .1:2408, 195.1:1701, engage:2408) nên mỗi hop còn ~2.5s.
 - Pool type `warp` (autoHop, maxHops mặc định 12) + API `/api/warp/status`, `/api/warp/hop`; `chat.js` retry-on-429 cùng request (`maybeHopRetry` → "hopped"/"rotated"), `open-sse/executors/opencode.js` key session theo `warpEpoch` để mint session mới sau hop; `resolveConnectionProxyConfig` trả `connectionProxyUrl` từ engine, strictProxy=true.
 - Verify live: 5 request liên tiếp `oc/deepseek-v4.1-flash-free` qua router đều 200 (request cần tới 8 hop, các request sau 1-2s); `ensureStarted` ~9s, hop ~2.5-9s.
-- Test: `tests/unit/warp-hop.test.mjs` (20 test); checker PASS 56/0.
+- Test: `tests/unit/warp-hop.test.mjs` (20 test lúc đó; 41 test hiện tại sau khi gộp test trùng).
 - Health/cooldown theo pool: `shouldTripCircuit` mở circuit sau N identity mới liên tiếp vẫn 429 (`WARP_LIMIT_STREAK` mặc định 6, `WARP_COOLDOWN_MS` mặc định 10 phút); `noteWarpSuccess()` reset khi request WARP thành công; `GET /api/warp/status` trả `health.*`.
 - Sửa 2026-12-26: `burnEgressIdentity` gọi `loadHealth()` trước `saveHealth()` — tránh ghi đè mất cooldown/outcomes đã persist khi cold start (nhánh "rotated" burn trước lần load đầu).
 - Sửa 2026-12-26: reserve slot probe half-open trước khi hop (`reserveProbeSlot`/`releaseProbeSlot`) — hết race `4/3 probes` khi hai request 429 đồng thời.
@@ -211,14 +211,11 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 
 ### 2026-12-27 — Mint session mới khi 429 (kể cả session native của desktop)
 
-- **Kiểm tra client (OpenCode desktop/CLI v2.6.7, Bearer public)**: **không** Mint session mới khi 429. `QuotaExceeded.isRetryable = retryHint(http) ?? false` → `FreeUsageLimitError` không retry; `to-session-error.ts` chỉ hiện "Free usage limit reached..."; capture live CLI: 1 `ses_...` mỗi lần chạy, 429 là dừng (exit 1), không gọi lại. Issue upstream **#76178** xác nhận: quota free tính theo affinity `x-opencode-session`, session bị chặn thì bị chặn mãi; workaround duy nhất = root session mới (**fix phía client chưa có upstream**). Desktop comment: `retry-after` bị jitter nên không phải reset time.
-- **Lỗ hổng router**: `resolveOpencodeSession` trả nguyên `x-opencode-session` native; nhánh 429 chỉ gọi `forgetOpencodeSession` (hàm này chỉ xoá id router tự mint) → client gửi session native (desktop luôn gửi) thì router không bao giờ mint session mới; `warpEpoch` không áp cho session native.
-- **Sửa (hook, file đích `open-sse/executors/opencode.js`)**:
-  - `nativeOpencodeSessions` (Map bounded 1000, TTL 2h, epoch-aware): `resolveNativeSession` giữ nguyên id native ở epoch 0 khi chưa retire, trả id đã mint cho mapping cùng epoch, mint id mới khi đổi `warpEpoch` (sau hop WARP); `retireNativeSession` luôn mint id mới (advance nếu replacement cũng bị 429).
-  - `execute()`: 429 → `retireNativeSession` → `credentials._opencodeSession = id mới` → `continue`; cờ `sessionRetiredOn429` chặn replay quá 1 lần; session mới cũng 429 thì trả 429 như cũ.
-  - Gate: chỉ `status === 429` (403 `FreeTierError` là tier gate), có `providerSpecificData`, và `nativeSession(rawHeaders)` tồn tại (credential trần của unit test upstream giữ hành vi cũ).
-- Test: `diepxuan/overlay/tests/unit/opencode-session-mint-on-429.test.js` (7 test); 45/45 pass gồm 13 `opencode-overload-retry` + 25 `opencode-session` (không phá test upstream).
-- Tài liệu chi tiết: `diepxuan/docs/UPDATE-2026-12-27.md`.
+- Client OpenCode desktop/CLI v2.6.7 (Bearer `public`) **không** mint session mới khi 429: `QuotaExceeded.isRetryable = retryHint(http) ?? false` → `FreeUsageLimitError` không retry, CLI dừng (exit 1); upstream **#76178**: quota free theo affinity `x-opencode-session`, session bị chặn thì chặn mãi, fix client chưa có. `retry-after` bị jitter, không phải reset time.
+- Lỗ hổng: router trả nguyên session native, nhánh 429 chỉ `forgetOpencodeSession` (chỉ xoá id router tự mint) → desktop luôn gửi session native nên không bao giờ mint mới; `warpEpoch` không áp cho native.
+- Sửa (hook → `open-sse/executors/opencode.js`): `nativeOpencodeSessions` epoch-aware (bounded 1000, TTL 2h) — `resolveNativeSession` giữ id ở epoch 0, mint mới khi retire hoặc đổi `warpEpoch`; `retireNativeSession` mint id mới; `execute()` 429 → retire → thay `_opencodeSession` → replay **1 lần** (`sessionRetiredOn429`). Gate: native session + `providerSpecificData` + `status === 429` (403 tier gate; credential trần giữ hành vi upstream).
+- Test: `diepxuan/overlay/tests/unit/opencode-session-mint-on-429.test.js` (7 test); 45/45 pass gồm 13 `opencode-overload-retry` + 25 `opencode-session`.
+- Chi tiết: `diepxuan/docs/UPDATE-2026-12-27.md`.
 
 ## Ghi chú merge/rebase
 

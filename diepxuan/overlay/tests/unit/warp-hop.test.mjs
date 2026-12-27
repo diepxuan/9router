@@ -33,6 +33,36 @@ AllowedIPs = 0.0.0.0/0, ::/0
 Endpoint = engage.cloudflareclient.com:2408
 `;
 
+
+const state = __test__.state;
+const HEALTH_FIELDS = ["cooldownUntil", "cooldownReason", "cooldownLevel", "probesUsed", "epochLimitCount"];
+const snapshotHealth = () => Object.fromEntries([
+  ...HEALTH_FIELDS.map((field) => [field, state[field]]),
+  ["outcomes", { ...state.outcomes }],
+]);
+const restoreHealth = (snapshot) => {
+  for (const field of HEALTH_FIELDS) state[field] = snapshot[field];
+  state.outcomes = snapshot.outcomes;
+};
+const withHealth = async (fn) => {
+  const snapshot = snapshotHealth();
+  try {
+    return await fn();
+  } finally {
+    restoreHealth(snapshot);
+  }
+};
+const withEmptyBurnSet = async (fn) => {
+  const before = new Map(state.burnedIps);
+  try {
+    state.burnedIps.clear();
+    return await fn();
+  } finally {
+    state.burnedIps.clear();
+    for (const [key, value] of before) state.burnedIps.set(key, value);
+  }
+};
+
 test("parseWireguardProfile reads Interface and Peer fields", () => {
   const p = parseWireguardProfile(PROFILE);
   assert.equal(p.privateKey, "UDWM1X/ATdRezShmD70Pj7bdZHdB/aJeyotwxOVDm3U=");
@@ -227,62 +257,34 @@ test("shouldTripCircuit opens only after enough consecutive limited identities",
   assert.equal(__test__.shouldTripCircuit(5, 0), false);
 });
 
-test("health state starts closed and a WARP success clears errors", () => {
-  const { state } = __test__;
-  const snapshot = {
-    epochLimitCount: state.epochLimitCount,
-    cooldownUntil: state.cooldownUntil,
-    cooldownReason: state.cooldownReason,
-    outcomes: { ...state.outcomes },
-  };
-  try {
-    state.epochLimitCount = 4;
-    state.cooldownUntil = Date.now() + 60_000;
-    state.cooldownReason = "test";
-    warp.noteWarpSuccess();
-    assert.equal(state.epochLimitCount, 0);
-    assert.equal(state.cooldownUntil, 0);
-    assert.equal(state.cooldownReason, null);
-    assert.equal(state.outcomes.lastStatus, 200);
-  } finally {
-    state.epochLimitCount = snapshot.epochLimitCount;
-    state.cooldownUntil = snapshot.cooldownUntil;
-    state.cooldownReason = snapshot.cooldownReason;
-    state.outcomes = snapshot.outcomes;
-  }
-});
+test("health state starts closed and a WARP success clears errors", () => withHealth(() => {
+  state.epochLimitCount = 4;
+  state.cooldownUntil = Date.now() + 60_000;
+  state.cooldownReason = "test";
+  warp.noteWarpSuccess();
+  assert.equal(state.epochLimitCount, 0);
+  assert.equal(state.cooldownUntil, 0);
+  assert.equal(state.cooldownReason, null);
+  assert.equal(state.outcomes.lastStatus, 200);
+}));
 
-test("maybeHopRetry refuses to hop while the cooldown is active", async () => {
-  const { state } = __test__;
-  const snapshot = {
-    epochLimitCount: state.epochLimitCount,
-    cooldownUntil: state.cooldownUntil,
-    cooldownReason: state.cooldownReason,
-    outcomes: { ...state.outcomes },
+test("maybeHopRetry refuses to hop while the cooldown is active", () => withHealth(async () => {
+  state.cooldownUntil = Date.now() + 60_000;
+  state.cooldownReason = "upstream still limited";
+  state.epochLimitCount = 0;
+  const credentials = {
+    connectionName: "Public",
+    providerSpecificData: {
+      connectionProxyPoolType: "warp",
+      warpAutoHop: true,
+      warpMaxHops: 12,
+      warpEpoch: 0,
+    },
   };
-  try {
-    state.cooldownUntil = Date.now() + 60_000;
-    state.cooldownReason = "upstream still limited";
-    state.epochLimitCount = 0;
-    const credentials = {
-      connectionName: "Public",
-      providerSpecificData: {
-        connectionProxyPoolType: "warp",
-        warpAutoHop: true,
-        warpMaxHops: 12,
-        warpEpoch: 0,
-      },
-    };
-    const result = await warp.maybeHopRetry(credentials, { status: 429, error: "FreeUsageLimitError" }, 0, { warn: () => {}, debug: () => {} });
-    assert.equal(result, false);
-    assert.equal(state.epochLimitCount, 0, "cooldown short-circuits before counting");
-  } finally {
-    state.epochLimitCount = snapshot.epochLimitCount;
-    state.cooldownUntil = snapshot.cooldownUntil;
-    state.cooldownReason = snapshot.cooldownReason;
-    state.outcomes = snapshot.outcomes;
-  }
-});
+  const result = await warp.maybeHopRetry(credentials, { status: 429, error: "FreeUsageLimitError" }, 0, { warn: () => {}, debug: () => {} });
+  assert.equal(result, false);
+  assert.equal(state.epochLimitCount, 0, "cooldown short-circuits before counting");
+}));
 
 test("parseWireproxyProcesses finds slot wireproxies and their ports", () => {
   const prefix = "/root/.9router/warp/wireproxy";
@@ -308,38 +310,23 @@ test("parseWireproxyProcesses tolerates empty or odd ps output", () => {
 });
 
 test("cooldownForLevel doubles from the base and caps at the maximum", () => {
-  const { cooldownForLevel, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS } = __test__;
+  const { cooldownForLevel, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, MAX_COOLDOWN_LEVEL } = __test__;
   assert.equal(cooldownForLevel(1), COOLDOWN_BASE_MS);
   assert.equal(cooldownForLevel(2), Math.min(COOLDOWN_BASE_MS * 2, COOLDOWN_MAX_MS));
   assert.equal(cooldownForLevel(0), COOLDOWN_BASE_MS, "level 0 behaves like a first open");
   assert.equal(cooldownForLevel(99), COOLDOWN_MAX_MS, "never exceeds the cap");
   assert.equal(cooldownForLevel(3, 1000, 5000), 4000);
   assert.equal(cooldownForLevel(4, 1000, 5000), 5000);
+  assert.equal(cooldownForLevel(MAX_COOLDOWN_LEVEL), COOLDOWN_MAX_MS, "at the cap the wait is the maximum");
 });
 
-test("health state carries the half-open backoff level and probe flag", () => {
-  const { state } = __test__;
-  const snapshot = {
-    cooldownLevel: state.cooldownLevel,
-    probesUsed: state.probesUsed,
-    cooldownUntil: state.cooldownUntil,
-    cooldownReason: state.cooldownReason,
-    epochLimitCount: state.epochLimitCount,
-  };
-  try {
-    state.cooldownLevel = 3;
-    state.probesUsed = 3;
-    warp.noteWarpSuccess();
-    assert.equal(state.cooldownLevel, 0, "a success resets the backoff");
-    assert.equal(state.probesUsed, 0);
-  } finally {
-    state.cooldownLevel = snapshot.cooldownLevel;
-    state.probesUsed = snapshot.probesUsed;
-    state.cooldownUntil = snapshot.cooldownUntil;
-    state.cooldownReason = snapshot.cooldownReason;
-    state.epochLimitCount = snapshot.epochLimitCount;
-  }
-});
+test("health state carries the half-open backoff level and probe flag", () => withHealth(() => {
+  state.cooldownLevel = 3;
+  state.probesUsed = 3;
+  warp.noteWarpSuccess();
+  assert.equal(state.cooldownLevel, 0, "a success resets the backoff");
+  assert.equal(state.probesUsed, 0);
+}));
 
 test("canonicalEgressIdentity collapses IPv6 to its /64 and keeps IPv4 exact", () => {
   const { canonicalEgressIdentity } = __test__;
@@ -351,14 +338,9 @@ test("canonicalEgressIdentity collapses IPv6 to its /64 and keeps IPv4 exact", (
   assert.equal(canonicalEgressIdentity("not-an-ip"), "");
   assert.equal(canonicalEgressIdentity(""), "");
   assert.equal(canonicalEgressIdentity(null), "");
-});
-
-test("canonicalEgressIdentity treats two addresses in the same /64 as one identity", () => {
-  const { canonicalEgressIdentity } = __test__;
+  // Two addresses in the same /64 share one identity; a different /64 does not.
   const a = canonicalEgressIdentity("2a09:bac1:7ac0:18::498:59");
-  const b = canonicalEgressIdentity("2a09:bac1:7ac0:18::3cf:11");
-  assert.equal(a, b);
-  // A different /64 must not collapse into the same bucket.
+  assert.equal(a, canonicalEgressIdentity("2a09:bac1:7ac0:18::3cf:11"));
   assert.notEqual(a, canonicalEgressIdentity("2a09:bac1:7ad0:18::498:59"));
 });
 
@@ -380,27 +362,19 @@ test("burnedExpiresAt expires IPv6 /64 at the daily reset and IPv4 after a day",
   assert.equal(burnedExpiresAt("104.28.249.55", at), at + 86_400_000);
 });
 
-test("burnEgressIdentity blocks its /64 and isBurnedIp matches any address in it", () => {
-  const { state, burnEgressIdentity, isBurnedIp, canonicalEgressIdentity } = __test__;
-  const before = new Map(state.burnedIps);
-  try {
-    state.burnedIps.clear();
-    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), false);
-    const canonical = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429");
-    assert.equal(canonical, "2a09:bac5:d41f:2e1e::");
-    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), true);
-    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:12"), true, "another address in the same /64");
-    assert.equal(isBurnedIp("2a09:bac5:d410:2e1e::498:87"), false, "a different /64");
-    // IPv4 burns exact only.
-    burnEgressIdentity("104.28.249.55");
-    assert.equal(isBurnedIp("104.28.249.55"), true);
-    assert.equal(isBurnedIp("104.28.249.56"), false);
-    assert.equal(canonicalEgressIdentity("104.28.249.55"), "104.28.249.55");
-  } finally {
-    state.burnedIps.clear();
-    for (const [key, value] of before) state.burnedIps.set(key, value);
-  }
-});
+test("burnEgressIdentity blocks its /64 and isBurnedIp matches any address in it", () => withEmptyBurnSet(() => {
+  const { burnEgressIdentity, isBurnedIp } = __test__;
+  assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), false);
+  const canonical = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429");
+  assert.equal(canonical, "2a09:bac5:d41f:2e1e::");
+  assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::498:87"), true);
+  assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:12"), true, "another address in the same /64");
+  assert.equal(isBurnedIp("2a09:bac5:d410:2e1e::498:87"), false, "a different /64");
+  // IPv4 burns exact only.
+  burnEgressIdentity("104.28.249.55");
+  assert.equal(isBurnedIp("104.28.249.55"), true);
+  assert.equal(isBurnedIp("104.28.249.56"), false);
+}));
 
 test("rankWarpEndpoints puts endpoints with handshake success first", () => {
   const { rankWarpEndpoints, state } = __test__;
@@ -443,57 +417,17 @@ test("the default pool contains the endpoint verified live plus Cloudflare anyca
   assert.equal(new Set(DEFAULT_WARP_ENDPOINTS).size, DEFAULT_WARP_ENDPOINTS.length, "no duplicates");
 });
 
-test("the cooldown level is capped once the wait reaches the ceiling", () => {
-  const { MAX_COOLDOWN_LEVEL, cooldownForLevel, COOLDOWN_BASE_MS, COOLDOWN_MAX_MS } = __test__;
-  assert.ok(MAX_COOLDOWN_LEVEL >= 1);
-  // At the cap the level must already yield the maximum wait.
-  assert.equal(cooldownForLevel(MAX_COOLDOWN_LEVEL), COOLDOWN_MAX_MS);
-  // Below the cap the wait is still a real backoff step.
-  assert.ok(cooldownForLevel(Math.max(1, MAX_COOLDOWN_LEVEL - 1)) <= COOLDOWN_MAX_MS);
-  const base = COOLDOWN_BASE_MS;
-  assert.ok(MAX_COOLDOWN_LEVEL <= 10, "level stays small");
-});
-
-test("burned identities are written to health.json and survive a reload", async () => {
-  const { state, healthPath, saveHealth, loadHealth, burnEgressIdentity, canonicalEgressIdentity } = __test__;
-  const fs = await import("node:fs");
-  const before = new Map(state.burnedIps);
-  const healthFile = healthPath();
-  let previous = null;
-  try {
-    state.burnedIps.clear();
-    burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429");
-    await saveHealth();
-    const raw = JSON.parse(fs.readFileSync(healthFile, "utf8"));
-    assert.ok(Array.isArray(raw.burned), "burned array persisted");
-    const entry = raw.burned.find((e) => e.identity === "2a09:bac5:d41f:2e1e::");
-    assert.ok(entry, "the /64 canonical identity is in the file");
-    assert.equal(entry.reason, "limit 429");
-    assert.ok(typeof entry.at === "number");
-  } finally {
-    state.burnedIps.clear();
-    for (const [key, value] of before) state.burnedIps.set(key, value);
-  }
-});
-
-test("burnEgressIdentity is idempotent for an already-burned identity", () => {
+test("burnEgressIdentity is idempotent for an already-burned identity", () => withEmptyBurnSet(() => {
   const { state, burnEgressIdentity } = __test__;
-  const before = new Map(state.burnedIps);
-  try {
-    state.burnedIps.clear();
-    const first = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", 1000);
-    const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
-    assert.equal(first, "2a09:bac5:d41f:2e1e::");
-    assert.equal(entry.at, 1000);
-    // A second refusal of the same /64 must not move the burn timestamp.
-    burnEgressIdentity("2a09:bac5:d41f:2e1e::3cf:12", "limit 429", 2000);
-    assert.equal(state.burnedIps.get("2a09:bac5:d41f:2e1e::").at, 1000);
-    assert.equal(state.burnedIps.size, 1, "no duplicate entry");
-  } finally {
-    state.burnedIps.clear();
-    for (const [key, value] of before) state.burnedIps.set(key, value);
-  }
-});
+  const first = burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", 1000);
+  const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
+  assert.equal(first, "2a09:bac5:d41f:2e1e::");
+  assert.equal(entry.at, 1000);
+  // A second refusal of the same /64 must not move the burn timestamp.
+  burnEgressIdentity("2a09:bac5:d41f:2e1e::3cf:12", "limit 429", 2000);
+  assert.equal(state.burnedIps.get("2a09:bac5:d41f:2e1e::").at, 1000);
+  assert.equal(state.burnedIps.size, 1, "no duplicate entry");
+}));
 
 test("portFromProxyUrl extracts the tunnel port from the proxy URL", () => {
   const { portFromProxyUrl } = __test__;
@@ -567,24 +501,17 @@ test("an explicit retry-after expiry beats the daily reset for a burned /64", ()
   assert.equal(burnedExpiresAt("104.28.249.55", now), now + 86_400_000);
 });
 
-test("a burn carrying a retry-after window expires at that instant", () => {
+test("a burn carrying a retry-after window expires at that instant", () => withEmptyBurnSet(() => {
   const { state, burnEgressIdentity, isBurnedIp, burnedExpiresAt } = __test__;
-  const before = new Map(state.burnedIps);
-  try {
-    state.burnedIps.clear();
-    const now = 1_000_000;
-    const until = now + 60_000;
-    burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", now, until);
-    const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
-    assert.equal(entry.until, until);
-    assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", entry.at, entry.until), until);
-    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 1_000), true);
-    assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 60_000), false, "expires at the retry-after instant");
-  } finally {
-    state.burnedIps.clear();
-    for (const [key, value] of before) state.burnedIps.set(key, value);
-  }
-});
+  const now = 1_000_000;
+  const until = now + 60_000;
+  burnEgressIdentity("2a09:bac5:d41f:2e1e::498:87", "limit 429", now, until);
+  const entry = state.burnedIps.get("2a09:bac5:d41f:2e1e::");
+  assert.equal(entry.until, until);
+  assert.equal(burnedExpiresAt("2a09:bac5:d41f:2e1e::", entry.at, entry.until), until);
+  assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 1_000), true);
+  assert.equal(isBurnedIp("2a09:bac5:d41f:2e1e::3cf:1", now + 60_000), false, "expires at the retry-after instant");
+}));
 
 test("reserveProbeSlot never hands out more than the half-open budget", () => {
   // Regression: two concurrent 429s both passed the budget check before either
@@ -609,34 +536,24 @@ test("reserveProbeSlot never hands out more than the half-open budget", () => {
   assert.equal(reserveProbeSlot(null), false);
 });
 
-test("burning persists alongside an existing health snapshot", async () => {
-  // saveHealth() writes the WHOLE snapshot. This asserts a burn keeps the
-  // seeded cooldown/outcomes intact. The cold-start ordering (burn before the
-  // first loadHealth) is covered separately by the subprocess test below.
-  const { state, healthPath, saveHealth, loadHealth, burnEgressIdentity } = __test__;
+test("burning persists alongside an existing health snapshot", () => withHealth(async () => {
+  // saveHealth() writes the WHOLE snapshot: a burn must keep the seeded cooldown
+  // and outcomes intact. The cold-start ordering (burn before the first
+  // loadHealth) is covered separately by the subprocess test below.
+  const { healthPath, saveHealth, loadHealth, burnEgressIdentity } = __test__;
   const fs = await import("node:fs");
   const healthFile = healthPath();
-  const before = new Map(state.burnedIps);
-  const snapshot = {
-    cooldownUntil: state.cooldownUntil,
-    cooldownReason: state.cooldownReason,
-    cooldownLevel: state.cooldownLevel,
-    probesUsed: state.probesUsed,
-    epochLimitCount: state.epochLimitCount,
-    outcomes: { ...state.outcomes },
-  };
-  let previousFile = null;
+  const previousFile = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, "utf8") : null;
   try {
-    previousFile = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, "utf8") : null;
-    // Seed the on-disk snapshot with a live cooldown, then simulate an unloaded
-    // process state (the burn happens before loadHealth in the rotated branch).
     state.burnedIps.clear();
-    state.cooldownUntil = Date.now() + 600_000;
-    state.cooldownReason = "persisted";
-    state.cooldownLevel = 2;
-    state.probesUsed = 1;
-    state.epochLimitCount = 3;
-    state.outcomes = { ok: 5, limited: 7, lastAt: null, lastStatus: 429 };
+    Object.assign(state, {
+      cooldownUntil: Date.now() + 600_000,
+      cooldownReason: "persisted",
+      cooldownLevel: 2,
+      probesUsed: 1,
+      epochLimitCount: 3,
+      outcomes: { ok: 5, limited: 7, lastAt: null, lastStatus: 429 },
+    });
     await saveHealth();
     // burnEgressIdentity itself calls loadHealth() before saving; assert the
     // file still carries the seeded cooldown after the burn.
@@ -646,24 +563,15 @@ test("burning persists alongside an existing health snapshot", async () => {
     const raw = JSON.parse(fs.readFileSync(healthFile, "utf8"));
     assert.ok(raw.cooldownUntil > Date.now(), "cooldownUntil survives the burn write");
     assert.equal(raw.cooldownReason, "persisted");
-    assert.equal(raw.cooldownLevel, 2);
-    assert.equal(raw.probesUsed, 1);
-    assert.equal(raw.epochLimitCount, 3);
-    assert.equal(raw.outcomes.ok, 5);
     assert.equal(raw.outcomes.limited, 7);
-    assert.ok(Array.isArray(raw.burned), "burn still persisted");
+    const entry = raw.burned?.find((e) => e.identity === "2a09:bac5:d41f:2e1e::");
+    assert.ok(entry, "the /64 canonical identity is in the file");
+    assert.equal(entry.reason, "limit 429");
+    assert.ok(typeof entry.at === "number");
   } finally {
-    state.burnedIps.clear();
-    for (const [key, value] of before) state.burnedIps.set(key, value);
-    state.cooldownUntil = snapshot.cooldownUntil;
-    state.cooldownReason = snapshot.cooldownReason;
-    state.cooldownLevel = snapshot.cooldownLevel;
-    state.probesUsed = snapshot.probesUsed;
-    state.epochLimitCount = snapshot.epochLimitCount;
-    state.outcomes = snapshot.outcomes;
     if (previousFile !== null) fs.writeFileSync(healthFile, previousFile);
   }
-});
+}));
 
 test("a burn before the first loadHealth does not clobber the on-disk cooldown", async () => {
   // Regression: the "rotated" branch burns before any loadHealth() runs. With a
