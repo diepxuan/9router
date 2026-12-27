@@ -202,6 +202,14 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Kiểm chứng wildcard của Next.js (`isCsrfOriginAllowed` trong `next/dist/server/app-render/csrf-protection.js`): `9router.diepxuan.*` chỉ khớp **đúng một label** (`.corp`, `.com`) nên **không** khớp `.io.vn` (hai label) — vẫn phải liệt kê tường minh; `9router.diepxuan.**` **không hoạt động** (Next chỉ cho `**` ở đầu pattern); `*.diepxuan.io.vn` / `**.diepxuan.io.vn` khớp `.io.vn` nhưng rộng hơn cần thiết nên không dùng.
 - Kiểm chứng live trước khi sửa: `Origin: http://9router.diepxuan.io.vn:3000` trên dev asset bị 403 `Unauthorized`, trong khi `.corp` và `10.0.0.101` trả 404 (đã qua origin gate).
 
+### 2026-12-27 — /v1/files trả 404 JSON (tránh Next.js nhận là Server Action)
+
+- **Nguyên nhân**: Next.js coi mọi `POST` có `Content-Type: multipart/form-data` hoặc `application/x-www-form-urlencoded` là Server Action, bất kể path (`next/dist/server/lib/server-action-request-meta.js`). 9Router không có route `/v1/files` (không có trong base `44e0aa4f` lẫn upstream `v0.6.5`), nên client gửi file attachment (`POST /v1/files`, 4055 lần trong log dev) rơi vào `action-handler` và trả `400 Invalid Server Actions request.` (hoặc `409 Failed to find Server Action`) kèm stack trace.
+- **Không phải lỗi fork**: cùng path `/foo/bar` multipart cũng 400; fork không đụng `src/proxy.js`, `src/dashboardGuard.js`, `next.config.mjs`; base tag cũng không có route.
+- **Sửa**: thêm overlay route `src/app/api/v1/files/route.js` trả `404` JSON `not_found` ("Files API is not implemented … send base64 inline"), `OPTIONS` 204 CORS. Route handler dưới `/api/v1` được match trước nhánh Server Action (đã kiểm chứng: `POST /v1/embeddings` multipart trả JSON của handler, không phải action error); rewrite `/v1/:path*` → `/api/v1/:path*` là afterFiles nên route tĩnh được ưu tiên.
+- Test: `tests/unit/v1-files-404.test.mjs` (3 test: POST 404 JSON, GET/DELETE 404, OPTIONS 204).
+
+
 ## Ghi chú merge/rebase
 
 - PR chỉ tạo trên `diepxuan/9router`, không lên upstream `decolua/9router`.

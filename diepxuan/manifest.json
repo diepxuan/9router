@@ -54,7 +54,9 @@
       "description": "Infrastructure: feature flag, dev.sh, next.config dev origins, .gitignore local state, CI/CD, governance files, CLI package.",
       "overlayFiles": [
         "src/diepxuan/shared/config/flags.js",
-        "tests/unit/diepxuan-feature-flags.test.js"
+        "tests/unit/diepxuan-feature-flags.test.js",
+        "src/app/api/v1/files/route.js",
+        "tests/unit/v1-files-404.test.mjs"
       ],
       "documentedFiles": [
         ".github/workflows/build-and-deploy.yml",
