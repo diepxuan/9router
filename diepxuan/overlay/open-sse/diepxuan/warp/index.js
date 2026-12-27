@@ -80,23 +80,67 @@ const ACCOUNT_ATTEMPTS_PER_HOP = 2;
 // free lane itself — client attestation, IP-range or global throttling). Stop
 // minting accounts for a cooldown window instead of burning hundreds of them.
 const LIMIT_STREAK_THRESHOLD = Number(process.env.WARP_LIMIT_STREAK) > 0 ? Number(process.env.WARP_LIMIT_STREAK) : 6;
-const COOLDOWN_MS = Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 10 * 60 * 1000;
+// Half-open circuit: the upstream free lane re-opens in short windows (observed
+// 2-11 minutes). A fixed 10-minute lockout plus a 6-identity streak per cycle
+// misses those windows, so the pause starts short and doubles, and once it
+// expires we spend exactly ONE fresh identity as a probe instead of six.
+const COOLDOWN_BASE_MS = Number(process.env.WARP_COOLDOWN_BASE_MS) > 0 ? Number(process.env.WARP_COOLDOWN_BASE_MS) : 60 * 1000;
+const COOLDOWN_MAX_MS = Number(process.env.WARP_COOLDOWN_MAX_MS) > 0
+  ? Number(process.env.WARP_COOLDOWN_MAX_MS)
+  : (Number(process.env.WARP_COOLDOWN_MS) > 0 ? Number(process.env.WARP_COOLDOWN_MS) : 5 * 60 * 1000);
+// A fresh WARP identity only has ~1-in-3 odds of hitting an open free lane, so a
+// half-open window spends a small budget of probes (not the full 6-identity
+// streak) before the circuit opens again.
+const HALF_OPEN_PROBES = Number(process.env.WARP_PROBE_COUNT) > 0 ? Number(process.env.WARP_PROBE_COUNT) : 3;
 const WARP_REG_API = "api.cloudflareclient.com";
 const WARP_REG_PATH = "/v0a2158/reg";
 const REGISTER_TIMEOUT_MS = 25 * 1000;
 
-// Reachable WARP endpoints, verified live from this host (2026-12-26). The
-// endpoint handed out by registration (engage.cloudflareclient.com:2408)
-// intermittently fails the WireGuard handshake from this network, so attempts
-// rotate through verified IP:port pairs.
-export const WARP_ENDPOINTS = [
+// Reachable WARP endpoints. The endpoint handed out by registration
+// (engage.cloudflareclient.com:2408) intermittently fails the WireGuard
+// handshake from this network, so attempts rotate through IP:port pairs.
+// The first block was verified live from this host (probe 2026-12-26: only
+// 162.159.192.1:1701, 188.114.97.1:4500 and engage:2408 completed a handshake);
+// the rest is Cloudflare's anycast pool (as also tracked by LarpCode) so a
+// network that blocks one port/colos still has candidates to reach.
+export const DEFAULT_WARP_ENDPOINTS = [
   "162.159.192.1:1701",
+  "188.114.97.1:4500",
+  "engage.cloudflareclient.com:2408",
   "162.159.192.1:4500",
   "162.159.192.2:1701",
   "162.159.192.1:2408",
   "162.159.195.1:1701",
-  "engage.cloudflareclient.com:2408",
+  "162.159.195.1:2408",
+  "162.159.192.1:4198",
+  "188.114.96.1:2408",
+  "162.159.192.1:500",
+  "162.159.193.1:2408",
+  "162.159.193.1:500",
+  "162.159.193.1:4500",
+  "162.159.192.1:854",
 ];
+
+const ENDPOINT_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):\d{1,5}$/;
+
+export function validWarpEndpoint(value) {
+  const trimmed = String(value || "").trim();
+  if (!ENDPOINT_PATTERN.test(trimmed)) return false;
+  const port = Number(trimmed.slice(trimmed.lastIndexOf(":") + 1));
+  return Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+/** Endpoint pool, with WARP_ENDPOINTS (comma separated) as an override. */
+export function warpEndpointPool() {
+  const env = String(process.env.WARP_ENDPOINTS || "").trim();
+  if (env) {
+    const custom = env.split(",").map((v) => v.trim()).filter((v) => v.length > 0 && validWarpEndpoint(v));
+    if (custom.length > 0) return custom;
+  }
+  return [...DEFAULT_WARP_ENDPOINTS];
+}
+
+export const WARP_ENDPOINTS = warpEndpointPool();
 
 // Pinned binary (sha256 from the upstream release checksums.txt). Downloaded
 // once into <DATA_DIR>/warp/bin; env override stays available for air-gapped
@@ -112,6 +156,92 @@ const BINARIES = {
     },
   },
 };
+
+// ─── Egress identity (IPv6 /64 bucket) + daily free-pool reset ───────────
+//
+// Cloudflare WARP's free quota is counted per IPv6 /64 prefix (not per full
+// address) and OpenCode's free lane buckets quota the same way, so a "new"
+// WARP address inside a /64 that was already spent is not a new identity.
+// IPv4 addresses keep their exact identity. Mirrors LarpCode's
+// canonicalEgressIdentity()/nextFreeReset().
+const DAY_MS = 86_400_000;
+// Next Cloudflare WARP daily free-pool reset: next UTC midnight + 65 minutes.
+const DAILY_RESET_OFFSET_MS = 3_900_000;
+// IPv4 burns expire after a day; IPv6 /64 burns last until the daily reset.
+const BURNED_IPV4_TTL_MS = DAY_MS;
+
+/** Parse an IPv6 literal into 8 groups (null when invalid). Node's own parser
+ *  normalises the text, so there is no hand-written grammar to maintain. */
+function parseIpv6(text) {
+  const raw = String(text || "").trim().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!net.isIPv6(raw)) return null;
+  let host;
+  try { host = new URL(`http://[${raw}]`).hostname.replace(/^\[|\]$/g, ""); } catch { return null; }
+  const [head, tail] = host.includes("::")
+    ? host.split("::").map((part) => (part ? part.split(":") : []))
+    : [host.split(":"), []];
+  const zeros = new Array(8 - head.length - tail.length).fill("0");
+  return [...head, ...zeros, ...tail].map((group) => parseInt(group, 16));
+}
+
+/** Compress the /64 prefix: a burn identity always ends in "::". */
+function formatIpv6(prefix) {
+  let end = prefix.length;
+  while (end > 0 && prefix[end - 1] === 0) end -= 1;
+  return `${prefix.slice(0, end).map((group) => group.toString(16)).join(":")}::`;
+}
+
+/**
+ * Canonical identity used for burn tracking and rotation comparisons:
+ * - IPv4: exact dotted quad.
+ * - IPv6: its /64 network prefix (e.g. `2a09:bac5:509:2e6::`).
+ * - Invalid/empty input: "".
+ */
+export function canonicalEgressIdentity(ip) {
+  const value = String(ip == null ? "" : ip).trim().replace(/^\[|\]$/g, "");
+  if (!value) return "";
+  if (net.isIPv4(value)) return value;
+  const v6 = parseIpv6(value);
+  if (!v6) return "";
+  // IPv4-mapped IPv6 → treat as IPv4 instead of collapsing into ::/64.
+  if (v6.slice(0, 5).every((g) => g === 0) && v6[5] === 0xffff) {
+    return `${v6[6] >> 8}.${v6[6] & 0xff}.${v6[7] >> 8}.${v6[7] & 0xff}`;
+  }
+  return formatIpv6(v6.slice(0, 4));
+}
+
+/** The next Cloudflare WARP daily free-pool reset (~00:00-01:05 UTC). */
+export function nextFreeReset(now = Date.now()) {
+  return (Math.floor(now / DAY_MS) + 1) * DAY_MS + DAILY_RESET_OFFSET_MS;
+}
+
+/** When a burned identity becomes usable again. */
+export function burnedExpiresAt(identity, at = Date.now(), until = 0) {
+  // An explicit upstream retry-after wins: it is the exact moment the gateway
+  // said the bucket reopens. Otherwise fall back to the /64 daily reset (or a
+  // day for IPv4).
+  if (Number(until) > 0) return Number(until);
+  const value = String(identity || "");
+  return value.includes(":") ? nextFreeReset(at) : at + BURNED_IPV4_TTL_MS;
+}
+
+/** Parse an upstream retry-after (seconds, or an HTTP date) into an epoch ms. */
+export function parseRetryAfterMs(headers, now = Date.now()) {
+  if (!headers) return 0;
+  let raw = null;
+  try {
+    raw = typeof headers.get === "function"
+      ? headers.get("retry-after")
+      : (headers["retry-after"] ?? headers["Retry-After"] ?? null);
+  } catch { raw = null; }
+  if (raw == null) return 0;
+  const text = String(raw).trim();
+  if (!text) return 0;
+  const seconds = Number(text);
+  if (Number.isFinite(seconds) && seconds > 0) return now + Math.round(seconds * 1000);
+  const at = Date.parse(text);
+  return Number.isFinite(at) && at > now ? at : 0;
+}
 
 // In-memory state (like connectionProxy's rotation state, resets on restart).
 // tunnels: port → { child, endpoint, epoch, startedAt, retiring? }
@@ -130,7 +260,14 @@ const state = {
   epochLimitCount: 0,
   cooldownUntil: 0,
   cooldownReason: null,
+  cooldownLevel: 0,
+  probesUsed: 0,
   outcomes: { ok: 0, limited: 0, lastAt: null, lastStatus: null },
+  // Burned egress identities (canonical IPv4 / IPv6 /64) → { at, reason }.
+  burnedIps: new Map(),
+  lastEgressIdentity: null,
+  // Per-endpoint handshake stats → { ok, fail, lastAt }.
+  endpointStats: new Map(),
 };
 
 let endpointCursor = 0;
@@ -459,25 +596,39 @@ function parseHttpResponse(buffer) {
 }
 
 /**
- * POST the WARP registration payload through a SOCKS5 proxy using node's own
- * TLS stack (no shelling out to curl). Resolves to { status, body }.
+ * One HTTPS request through a SOCKS5 port using node's own TLS stack (no
+ * shelling out to curl): greets the proxy, opens TLS to `host:443`, sends a
+ * single HTTP/1.1 request and resolves to { status, headers, body }.
+ *
+ * Both the WARP registration POST and the Cloudflare trace GET share this state
+ * machine; only method, path and headers differ.
  */
-export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPath = WARP_REG_PATH, headers = {}, body = "", timeoutMs = REGISTER_TIMEOUT_MS }) {
+function socks5Http({
+  socksPort,
+  host,
+  method = "GET",
+  reqPath = "/",
+  headers = {},
+  body = "",
+  timeoutMs = 4000,
+  defaultHeaders = [],
+}) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket?.destroy(); } catch { /* ignore */ }
-      fn(value);
-    };
-    const timer = setTimeout(() => finish(reject, new Error("registration request timed out")), timeoutMs);
     let socket;
     let tlsSocket;
     let stage = 0;
     let s5buf = Buffer.alloc(0);
     const chunks = [];
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { tlsSocket?.destroy(); } catch { /* ignore */ }
+      try { socket?.destroy(); } catch { /* ignore */ }
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error("SOCKS request timed out")), timeoutMs);
 
     socket = net.connect({ host: "127.0.0.1", port: socksPort });
     socket.on("error", (e) => finish(reject, e));
@@ -496,13 +647,12 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
       if (stage === 1 && s5buf.length >= 2) {
         if (s5buf[0] !== 0x05 || s5buf[1] !== 0x00) return finish(reject, new Error("SOCKS5 auth rejected"));
         s5buf = s5buf.subarray(2);
-        const req = Buffer.concat([
+        stage = 2;
+        socket.write(Buffer.concat([
           Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
           hostBuf,
           Buffer.from([443 >> 8, 443 & 0xff]),
-        ]);
-        stage = 2;
-        socket.write(req);
+        ]));
       }
       if (stage === 2 && s5buf.length >= 4) {
         if (s5buf[0] !== 0x05) return finish(reject, new Error("bad SOCKS5 reply version"));
@@ -516,6 +666,7 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
         startTls();
       }
     });
+
     const startTls = () => {
       tlsSocket = tls.connect({
         socket,
@@ -526,20 +677,16 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
         stage = 4;
         const bodyBuf = Buffer.from(body, "utf8");
         const head = [
-          `POST ${reqPath} HTTP/1.1`,
+          `${method} ${reqPath} HTTP/1.1`,
           `Host: ${host}`,
-          "Content-Type: application/json",
-          `Content-Length: ${bodyBuf.length}`,
-          "User-Agent: okhttp/3.12.1",
-          "CF-Client-Version: a-6.11-2223",
-          "Accept: application/json",
+          ...defaultHeaders,
           ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
           "Connection: close",
           "",
           "",
         ].join("\r\n");
         tlsSocket.write(head);
-        tlsSocket.write(bodyBuf);
+        if (bodyBuf.length) tlsSocket.write(bodyBuf);
       });
       tlsSocket.on("data", (d) => chunks.push(d));
       tlsSocket.on("end", () => {
@@ -549,6 +696,147 @@ export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPa
       });
       tlsSocket.on("error", (e) => finish(reject, e));
     };
+  });
+}
+
+/** POST the WARP registration payload through a SOCKS5 proxy. */
+export function httpsPostViaSocks5({ socksPort, host = WARP_REG_API, path: reqPath = WARP_REG_PATH, body = "", timeoutMs = REGISTER_TIMEOUT_MS }) {
+  const bodyBuf = Buffer.from(body, "utf8");
+  return socks5Http({
+    socksPort,
+    host,
+    method: "POST",
+    reqPath,
+    body,
+    timeoutMs,
+    defaultHeaders: [
+      "Content-Type: application/json",
+      `Content-Length: ${bodyBuf.length}`,
+      "User-Agent: okhttp/3.12.1",
+      "CF-Client-Version: a-6.11-2223",
+      "Accept: application/json",
+    ],
+  });
+}
+
+/** GET a small HTTPS resource through a SOCKS5 port (Cloudflare trace). */
+export function httpsGetViaSocks5({ socksPort, host = "www.cloudflare.com", reqPath = "/cdn-cgi/trace", timeoutMs = 4000 }) {
+  return socks5Http({
+    socksPort,
+    host,
+    method: "GET",
+    reqPath,
+    timeoutMs,
+    defaultHeaders: ["Accept: text/plain"],
+  });
+}
+
+
+/**
+ * Read the Cloudflare trace through a SOCKS5 port and extract the egress
+ * identity. Returns { ip, warp, colo, identity, burned } or null.
+ * This is LarpCode's readiness proof: a tunnel is only really usable when a
+ * TLS request through it reports warp=on with an exit ip.
+ */
+export async function probeEgressIdentity(socksPort, { timeoutMs = 4000, logApi = null } = {}) {
+  try {
+    const res = await httpsGetViaSocks5({ socksPort, timeoutMs });
+    if (res.status !== 200) return null;
+    const kv = {};
+    for (const line of String(res.body || "").split(/\r?\n/)) {
+      const i = line.indexOf("=");
+      if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    if (!kv.ip) return null;
+    const identity = canonicalEgressIdentity(kv.ip);
+    return {
+      ip: kv.ip,
+      warp: kv.warp || null,
+      colo: kv.colo || null,
+      identity: identity || null,
+      burned: isBurnedIdentity(identity),
+    };
+  } catch (error) {
+    (logApi?.debug || log)("TRACE", `trace probe failed on ${socksPort}: ${String(error?.message || error).slice(0, 80)}`);
+    return null;
+  }
+}
+
+// ─── Burned egress identities (IPv6 /64, IPv4 exact) ──────────────────────
+
+function isBurnedIdentity(identity) {
+  if (!identity) return false;
+  const entry = state.burnedIps.get(identity);
+  if (!entry) return false;
+  if (burnedExpiresAt(identity, entry.at, entry.until) <= Date.now()) {
+    state.burnedIps.delete(identity);
+    return false;
+  }
+  return true;
+}
+
+/** Burn an egress identity so a hop never activates it again until its reset. */
+export function burnEgressIdentity(identity, reason = "free-limit", now = Date.now(), until = 0) {
+  const canonical = canonicalEgressIdentity(identity);
+  if (!canonical) return null;
+  // Already burned (and not expired): keep the original timestamp/expiry and do
+  // not log or write again — the same /64 can be refused several times in one
+  // request loop (pre-hop burn + outcome record).
+  const existing = state.burnedIps.get(canonical);
+  if (existing && burnedExpiresAt(canonical, existing.at, existing.until) > now) return canonical;
+  state.burnedIps.set(canonical, { at: now, reason, until: Number(until) > 0 ? Number(until) : 0 });
+  // Keep the map bounded: drop expired entries first, then the oldest.
+  for (const [key, entry] of state.burnedIps) {
+    if (burnedExpiresAt(key, entry.at, entry.until) <= now) state.burnedIps.delete(key);
+  }
+  while (state.burnedIps.size > 200) {
+    const oldest = [...state.burnedIps.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!oldest) break;
+    state.burnedIps.delete(oldest[0]);
+  }
+  log("BURN", `burned egress identity ${canonical} (${reason}); blocked until ${new Date(burnedExpiresAt(canonical, now, until)).toISOString()}`);
+  // Fire-and-forget durable write; the burn set must survive a restart.
+  // loadHealth() first: saveHealth() writes the WHOLE snapshot, so writing
+  // before the on-disk cooldown has been read would clobber a persisted
+  // cooldown with zero (the "rotated" branch burns before any loadHealth).
+  try {
+    loadHealth();
+    void saveHealth();
+  } catch { /* best effort */ }
+  return canonical;
+}
+
+/** True when the given IP (or its /64) was already burned. */
+export function isBurnedIp(ip, now = Date.now()) {
+  const canonical = canonicalEgressIdentity(ip);
+  if (!canonical) return false;
+  const entry = state.burnedIps.get(canonical);
+  if (!entry) return false;
+  return burnedExpiresAt(canonical, entry.at, entry.until) > now;
+}
+
+// ─── Endpoint ranking ────────────────────────────────────────────────────
+
+function noteEndpointResult(endpoint, ok) {
+  if (!endpoint) return;
+  if (!state.endpointStats.has(endpoint)) state.endpointStats.set(endpoint, { ok: 0, fail: 0, lastAt: 0 });
+  const stat = state.endpointStats.get(endpoint);
+  if (ok) stat.ok += 1; else stat.fail += 1;
+  stat.lastAt = Date.now();
+}
+
+/**
+ * Order endpoints by observed handshake success (best first), keeping the pool
+ * order for untried/equal ones. A dead endpoint therefore sinks to the back
+ * instead of costing a race slot every hop.
+ */
+export function rankWarpEndpoints(pool = warpEndpointPool(), stats = state.endpointStats) {
+  return [...pool].sort((a, b) => {
+    const sa = stats.get(a) || { ok: 0, fail: 0 };
+    const sb = stats.get(b) || { ok: 0, fail: 0 };
+    const score = (s) => (s.ok * 2) - s.fail;
+    const diff = score(sb) - score(sa);
+    return diff !== 0 ? diff : pool.indexOf(a) - pool.indexOf(b);
   });
 }
 
@@ -566,19 +854,18 @@ function buildRegisterPayload(publicKey) {
   });
 }
 
-function registerDirect(publicKey) {
+/** POST the registration payload to a WARP API origin or relay endpoint. */
+function postRegister({ transport = https, host, port, path: reqPath, headers, body }) {
   return new Promise((resolve, reject) => {
-    const body = buildRegisterPayload(publicKey);
-    const req = https.request({
-      host: WARP_REG_API,
-      path: WARP_REG_PATH,
+    const req = transport.request({
+      host,
+      ...(port ? { port } : {}),
+      path: reqPath,
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(body),
-        "User-Agent": "okhttp/3.12.1",
-        "CF-Client-Version": "a-6.11-2223",
-        Accept: "application/json",
+        ...headers,
       },
       timeout: REGISTER_TIMEOUT_MS,
     }, (res) => {
@@ -592,33 +879,27 @@ function registerDirect(publicKey) {
   });
 }
 
-function registerViaRelay(relayUrl, publicKey) {
-  return new Promise((resolve, reject) => {
-    const body = buildRegisterPayload(publicKey);
-    const url = new URL(relayUrl);
-    const transport = url.protocol === "https:" ? https : http;
-    const req = transport.request({
-      host: url.hostname,
-      port: url.port || (url.protocol === "https:" ? 443 : 80),
-      path: url.pathname || "/",
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body),
-        "x-relay-target": `https://${WARP_REG_API}`,
-        "x-relay-path": WARP_REG_PATH,
-      },
-      timeout: REGISTER_TIMEOUT_MS,
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (d) => chunks.push(d));
-      res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
-    });
-    req.on("timeout", () => req.destroy(new Error("relay registration timeout")));
-    req.on("error", reject);
-    req.end(body);
+function registerDirect(publicKey) {
+  return postRegister({
+    host: WARP_REG_API,
+    path: WARP_REG_PATH,
+    headers: { "User-Agent": "okhttp/3.12.1", "CF-Client-Version": "a-6.11-2223", Accept: "application/json" },
+    body: buildRegisterPayload(publicKey),
   });
 }
+
+function registerViaRelay(relayUrl, publicKey) {
+  const url = new URL(relayUrl);
+  return postRegister({
+    transport: url.protocol === "https:" ? https : http,
+    host: url.hostname,
+    port: url.port || (url.protocol === "https:" ? 443 : 80),
+    path: url.pathname || "/",
+    headers: { "x-relay-target": `https://${WARP_REG_API}`, "x-relay-path": WARP_REG_PATH },
+    body: buildRegisterPayload(publicKey),
+  });
+}
+
 
 // node:http is only needed for plain-http relay URLs.
 async function registerDevice(publicKey, via) {
@@ -694,6 +975,81 @@ function killStaleWireproxy() {
   });
 }
 
+// A wireproxy that is NOT in state.tunnels but still holds a slot port (left by
+// a previous process, a lost race, or a kill that raced a spawn) keeps the port
+// bound. The next hop then spawns on that port, the new child cannot bind and
+// exits immediately, and the hop reports "fresh tunnel exited before it could be
+// activated" forever. Sweep those orphans and reclaim the port before spawning.
+export function parseWireproxyProcesses(psOutput, prefix) {
+  const out = [];
+  for (const line of String(psOutput || "").split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const args = m[2];
+    if (!args.includes(prefix)) continue;
+    const conf = args.match(/wireproxy-(\d+)\.conf/);
+    out.push({ pid, args, port: conf ? Number(conf[1]) : null });
+  }
+  return out;
+}
+
+async function sweepOrphanWireproxies() {
+  const tracked = new Set();
+  for (const tunnel of state.tunnels.values()) {
+    if (tunnel?.child?.pid) tracked.add(tunnel.child.pid);
+  }
+  const dir = getWarpDir();
+  if (/['";`$]/.test(dir)) return [];
+  const prefix = path.join(dir, "wireproxy");
+  const psOutput = await new Promise((resolve) => {
+    execFile("ps", ["-eo", "pid,args"], (err, stdout) => resolve(err ? "" : String(stdout || "")));
+  });
+  const killed = [];
+  for (const proc of parseWireproxyProcesses(psOutput, prefix)) {
+    if (tracked.has(proc.pid) || proc.pid === process.pid) continue;
+    if (proc.port !== null && !PORTS.includes(proc.port)) continue;
+    try {
+      process.kill(proc.pid, "SIGKILL");
+      killed.push(proc.pid);
+    } catch { /* already gone */ }
+  }
+  if (killed.length) log("TUNNEL", `killed ${killed.length} orphan wireproxy (${killed.join(",")}) to free slot ports`);
+  if (killed.length) await sleep(200);
+  return killed;
+}
+
+// A slot port is reclaimable once nothing answers SOCKS on it any more.
+async function reclaimPort(port) {
+  if (!PORTS.includes(port)) return true;
+  if (await socketsProbeAlive(port)) {
+    await sweepOrphanWireproxies();
+  }
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    if (!(await socksProbe({ port, timeoutMs: 500 }))) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+function socketsProbeAlive(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (alive) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), 700);
+    socket.on("connect", () => finish(true));
+    socket.on("error", () => finish(false));
+  });
+}
+
 function killTunnel(port) {
   const tunnel = state.tunnels.get(port);
   if (!tunnel) return;
@@ -718,20 +1074,6 @@ function retireTunnel(port, graceMs = GRACE_MS) {
   tunnel.retiring = true;
   tunnel.retireTimer = setTimeout(() => killTunnel(port), graceMs);
   if (tunnel.retireTimer.unref) tunnel.retireTimer.unref();
-}
-
-function pickFreePort(preferred = null) {
-  if (preferred && !state.tunnels.has(preferred)) return preferred;
-  for (const port of PORTS) {
-    if (!state.tunnels.has(port)) return port;
-  }
-  // All slots busy: drain the oldest retiring tunnel immediately.
-  const oldest = state.draining[0];
-  if (oldest) {
-    killTunnel(oldest);
-    return oldest;
-  }
-  return null;
 }
 
 // Reserve distinct free ports for a parallel race. `state.tunnels` only lists
@@ -759,8 +1101,55 @@ function reservePorts(count, preferred = null) {
   return ports;
 }
 
-async function spawnTunnelOn(port, endpoint) {
+/** Identity the request behind these credentials was routed through (the
+ *  tunnel that owned its proxy port), falling back to the active one. */
+export function portFromProxyUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `socks5://${raw}`);
+    const port = Number(parsed.port);
+    if (Number.isInteger(port) && port > 0) return port;
+  } catch { /* fall through to the manual scan */ }
+  // Manual scan: the port is the digits after the LAST colon of the host part.
+  const match = raw.match(/:([0-9]{1,5})(?:[/?#]|$)/);
+  return match ? Number(match[1]) : null;
+}
+
+function routedIdentity(credentials) {
+  const port = portFromProxyUrl(credentials?.providerSpecificData?.connectionProxyUrl);
+  if (port) {
+    const tunnel = state.tunnels.get(port);
+    if (tunnel?.identity) return tunnel.identity;
+  }
+  const active = activeTunnel();
+  return active?.identity || state.lastEgressIdentity || null;
+}
+
+/** Cancel race losers. `cancelled` must be set BEFORE killTunnel: a loser still
+ *  awaiting ensureBin/reclaimPort reads the token and must not spawn a child. */
+function cancelAttempts(attempts, keepPort = null) {
+  for (const attempt of attempts) {
+    if (attempt.port === keepPort) continue;
+    attempt.token.cancelled = true;
+    killTunnel(attempt.port);
+  }
+}
+
+async function spawnTunnelOn(port, endpoint, token = null) {
   const wireproxy = await ensureBin("wireproxy");
+  // A race loser may be cancelled while it is still awaiting ensureBin / the
+  // port reclaim. Without this check it would spawn AFTER the winner was
+  // picked and stay alive untracked (the orphan that broke the next hop).
+  if (token?.cancelled) return false;
+  // The slot must actually be free: an orphan wireproxy (not tracked by
+  // state.tunnels) would keep the port bound, the new child would exit at once
+  // and the hop would fail with "fresh tunnel exited before it could be activated".
+  if (!(await reclaimPort(port))) {
+    state.lastError = `slot port ${port} still bound by a foreign listener`;
+    return false;
+  }
+  if (token?.cancelled) return false;
   const confPath = wireproxyConfPath(port);
   const profile = fs.readFileSync(profilePath(), "utf8");
   fs.writeFileSync(confPath, buildWireproxyConfig(profile, { port, endpoint }));
@@ -775,6 +1164,10 @@ async function spawnTunnelOn(port, endpoint) {
   } finally {
     try { fs.closeSync(logFd); } catch { /* ignore */ }
   }
+  if (token?.cancelled) {
+    try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    return false;
+  }
   const tunnel = {
     port,
     child,
@@ -783,6 +1176,7 @@ async function spawnTunnelOn(port, endpoint) {
     startedAt: new Date().toISOString(),
     retiring: false,
     retireTimer: null,
+    identity: null,
   };
   state.tunnels.set(port, tunnel);
   state.lastEndpoint = endpoint;
@@ -802,10 +1196,12 @@ async function spawnTunnelOn(port, endpoint) {
   while (Date.now() < deadline) {
     if (state.tunnels.get(port) !== tunnel) return false;
     if (await socksProbe({ port, timeoutMs: 1200 })) {
+      noteEndpointResult(endpoint, true);
       return true;
     }
     await sleep(250);
   }
+  noteEndpointResult(endpoint, false);
   killTunnel(port);
   return false;
 }
@@ -815,27 +1211,32 @@ async function spawnTunnelOn(port, endpoint) {
 // sequential sweep costs a whole READY_TIMEOUT_MS per dead endpoint, which is
 // what made early hops take ~10s; the race finishes in one timeout window.
 async function bringUpOnEndpoints({ preferredPort = null } = {}) {
-  const endpoints = WARP_ENDPOINTS.map((_, i) => WARP_ENDPOINTS[(endpointCursor + i) % WARP_ENDPOINTS.length]);
+  const pool = warpEndpointPool();
+  // Best-observed endpoints first; the untried ones keep pool order.
+  const ranked = rankWarpEndpoints(pool);
+  const endpoints = ranked.map((_, i) => ranked[(endpointCursor + i) % ranked.length]);
   const winners = [];
 
   while (endpoints.length > 0) {
     const batch = endpoints.splice(0, RACE_WIDTH);
     const ports = reservePorts(batch.length, preferredPort);
     if (ports.length === 0) break;
-    const attempts = batch.slice(0, ports.length).map((endpoint, i) => ({ endpoint, port: ports[i] }));
+    const attempts = batch.slice(0, ports.length).map((endpoint, i) => ({
+      endpoint,
+      port: ports[i],
+      token: { cancelled: false },
+    }));
 
     const settled = await new Promise((resolve) => {
       let pending = attempts.length;
       let done = false;
-      const results = [];
       const finish = (winner) => {
         if (done) return;
         done = true;
-        resolve({ winner, results });
+        resolve({ winner });
       };
       for (const attempt of attempts) {
-        spawnTunnelOn(attempt.port, attempt.endpoint).then((ok) => {
-          results.push({ ...attempt, ok });
+        spawnTunnelOn(attempt.port, attempt.endpoint, attempt.token).then((ok) => {
           if (ok) finish({ ...attempt, ok: true });
           else if (--pending === 0) finish(null);
         });
@@ -843,19 +1244,37 @@ async function bringUpOnEndpoints({ preferredPort = null } = {}) {
     });
 
     if (settled.winner) {
-      // Keep the winner; drop every other tunnel started for this race.
-      for (const attempt of attempts) {
-        if (attempt.port !== settled.winner.port) killTunnel(attempt.port);
-      }
-      const idx = WARP_ENDPOINTS.indexOf(settled.winner.endpoint);
-      endpointCursor = (idx + 1) % WARP_ENDPOINTS.length;
-      state.lastError = null;
-      state.lastIp = null;
-      state.lastEndpoint = settled.winner.endpoint;
       const tunnel = state.tunnels.get(settled.winner.port) || null;
-      return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel };
+      if (tunnel) {
+        // Keep the winner; drop every other tunnel started for this race.
+        cancelAttempts(attempts, settled.winner.port);
+        // Readiness proof (LarpCode): the tunnel is only proven usable once a
+        // TLS request through it reports warp=on with an exit IP. A tunnel that
+        // cannot fetch the trace is treated as a failed attempt.
+        const proof = await probeEgressIdentity(settled.winner.port, { timeoutMs: 4000 });
+        if (!proof || proof.warp !== "on") {
+          noteEndpointResult(settled.winner.endpoint, false);
+          cancelAttempts(attempts);
+          winners.push(`${settled.winner.endpoint} (no trace)`);
+          continue;
+        }
+        state.lastIp = proof.ip;
+        state.lastEgressIdentity = proof.identity || null;
+        tunnel.identity = proof.identity || null;
+        const rankedPool = warpEndpointPool();
+        const idx = rankedPool.indexOf(settled.winner.endpoint);
+        endpointCursor = idx >= 0 ? (idx + 1) % rankedPool.length : endpointCursor;
+        state.lastError = null;
+        state.lastEndpoint = settled.winner.endpoint;
+        return { ok: true, port: settled.winner.port, endpoint: settled.winner.endpoint, tunnel, identity: proof };
+      }
+      // The child exited (or was retired) between the probe and here: treat the
+      // attempt as failed and keep trying the remaining endpoints.
+      cancelAttempts(attempts);
+      winners.push(`${settled.winner.endpoint} (exited)`);
+      continue;
     }
-    for (const attempt of attempts) killTunnel(attempt.port);
+    cancelAttempts(attempts);
     winners.push(attempts.map((a) => a.endpoint).join(","));
   }
 
@@ -906,27 +1325,13 @@ async function registerViaActiveTunnelOrFallback() {
   return { ok: false, error: errors.join(" | ").slice(0, 400) };
 }
 
-// Clean the slots left by a previous process (dev restart, crash) so the first
-// request does not inherit a foreign wireproxy bound to our ports.
-async function cleanupStaleTunnels() {
-  const dir = getWarpDir();
-  if (/['";`$]/.test(dir)) return;
-  const confs = PORTS.map((port) => wireproxyConfPath(port)).filter((p) => fs.existsSync(p));
-  if (confs.length === 0) return;
-  await new Promise((resolve) => {
-    try {
-      execFile("pkill", ["-f", path.join(dir, "wireproxy")], () => resolve());
-    } catch { resolve(); }
-  });
-  await sleep(150);
-}
-
 async function start() {
   fs.mkdirSync(getWarpDir(), { recursive: true });
   await ensureBin("wireproxy");
-  // Only sweep foreign wireproxies when we own no tunnel: draining tunnels are
-  // still serving requests that were routed before the rotation.
-  if (state.tunnels.size === 0) await cleanupStaleTunnels();
+  // Sweep untracked wireproxies holding our slot ports (left by a previous
+  // process or a lost race). Tracked tunnels — including draining ones still
+  // serving in-flight requests — are kept.
+  await sweepOrphanWireproxies();
 
   // A profile on disk is enough to bring a tunnel up (e.g. one written by an
   // older wgcf-based install); registration is only needed when it is missing.
@@ -951,7 +1356,9 @@ async function start() {
   state.activePort = brought.port;
   started.epoch = state.epoch;
   state.lastError = null;
-  log("START", `tunnel up via ${proxyUrlForPort(brought.port)} | endpoint ${brought.endpoint}`);
+  if (brought.identity?.ip) state.lastIp = brought.identity.ip;
+  if (brought.identity?.identity) state.lastEgressIdentity = brought.identity.identity;
+  log("START", `tunnel up via ${proxyUrlForPort(brought.port)} | endpoint ${brought.endpoint}${state.lastIp ? ` | egress ${state.lastIp}` : ""}`);
 }
 
 export async function ensureStarted() {
@@ -975,6 +1382,7 @@ export async function ensureStarted() {
 
 async function doHop() {
   log("HOP", "rotating to a fresh WARP account");
+  await sweepOrphanWireproxies();
   const previousPort = state.activePort;
   const previousTunnel = activeTunnel();
   const prevAccount = loadAccount();
@@ -996,12 +1404,20 @@ async function doHop() {
         log("HOP", `attempt ${attempt}/${ACCOUNT_ATTEMPTS_PER_HOP}: ${last.error}`);
         continue;
       }
+      // A /64 that was already burned is not a fresh identity: keep rotating.
+      if (brought.identity?.burned) {
+        last = { ok: false, error: `fresh WARP identity ${brought.identity.identity} is already burned` };
+        log("HOP", `attempt ${attempt}/${ACCOUNT_ATTEMPTS_PER_HOP}: ${last.error}`);
+        killTunnel(brought.port);
+        continue;
+      }
       const nextEpoch = state.epoch + 1;
       state.epoch = nextEpoch;
       tunnel.epoch = nextEpoch;
       state.activePort = brought.port;
       state.lastHopAt = Date.now();
-      state.lastIp = null;
+      state.lastIp = brought.identity?.ip || null;
+      state.lastEgressIdentity = brought.identity?.identity || null;
       state.lastError = null;
       if (previousPort && previousPort !== brought.port) {
         // Keep the old identity alive for in-flight requests; the new port
@@ -1035,9 +1451,47 @@ async function doHop() {
   return last;
 }
 
+/** Reserve one half-open probe slot. Returns false when the budget is spent.
+ *  Reserving before awaiting the hop keeps two concurrent 429s from spending
+ *  more than HALF_OPEN_PROBES probes. */
+export function reserveProbeSlot(counter, budget = HALF_OPEN_PROBES) {
+  if (!counter || !(Number(budget) > 0)) return false;
+  const used = Number(counter.probesUsed) || 0;
+  if (used >= Number(budget)) return false;
+  counter.probesUsed = used + 1;
+  return true;
+}
+
+/** Release a probe slot that was reserved but never spent (hop did not run). */
+export function releaseProbeSlot(counter) {
+  if (!counter) return;
+  const used = Number(counter.probesUsed) || 0;
+  if (used > 0) counter.probesUsed = used - 1;
+}
+
+/** Pure gate for a queued hop: only the chat-hook path opts into the cooldown
+ *  re-check (manual POST /api/warp/hop must stay able to probe mid-cooldown). */
+export function queuedHopBlocked({ checkCooldown = false, cooldownUntil = 0, now = Date.now() } = {}) {
+  if (!checkCooldown) return null;
+  if (!(cooldownUntil > now)) return null;
+  return Math.max(0, Math.round((cooldownUntil - now) / 1000));
+}
+
 // Serialize hops: concurrent 429 retries must not spawn competing wireproxies.
-export function hop() {
-  const runNext = hopChain.then(() => doHop());
+// `checkCooldown` lets the chat-hook path re-check the circuit when the queued
+// hop actually starts: a second request can pass maybeHopRetry's cooldown check
+// while another request's hop is in flight, and by the time its own hop runs
+// the circuit may already be open. The manual POST /api/warp/hop must keep
+// bypassing the cooldown, so this is opt-in.
+export function hop({ checkCooldown = false } = {}) {
+  const runNext = hopChain.then(async () => {
+    if (checkCooldown) loadHealth();
+    const blockedFor = queuedHopBlocked({ checkCooldown, cooldownUntil: state.cooldownUntil, now: Date.now() });
+    if (blockedFor !== null) {
+      return { ok: false, error: `cooldown active (${blockedFor}s left): skipping queued hop` };
+    }
+    return doHop();
+  });
   hopChain = runNext.catch(() => {});
   return runNext;
 }
@@ -1076,15 +1530,29 @@ export function getStatus() {
     epoch: state.epoch,
     lastHopAt: state.lastHopAt ? new Date(state.lastHopAt).toISOString() : null,
     lastIp: state.lastIp,
+    lastEgressIdentity: state.lastEgressIdentity,
     lastError: state.lastError,
     lastEndpoint: state.lastEndpoint,
-    endpoints: [...WARP_ENDPOINTS],
+    endpoints: [...warpEndpointPool()],
+    endpointStats: [...state.endpointStats.entries()].map(([endpoint, stat]) => ({ endpoint, ...stat })),
+    burnedIdentities: [...state.burnedIps.entries()].map(([identity, entry]) => ({
+      identity,
+      reason: entry.reason,
+      burnedAt: new Date(entry.at).toISOString(),
+      expiresAt: new Date(burnedExpiresAt(identity, entry.at, entry.until)).toISOString(),
+      expired: burnedExpiresAt(identity, entry.at, entry.until) <= Date.now(),
+    })),
     dataDir: getWarpDir(),
     maxHops: DEFAULT_MAX_HOPS,
     graceMs: GRACE_MS,
     health: {
       epochLimitCount: state.epochLimitCount,
       limitStreakThreshold: LIMIT_STREAK_THRESHOLD,
+      cooldownLevel: state.cooldownLevel,
+      probesUsed: state.probesUsed,
+      probeBudget: HALF_OPEN_PROBES,
+      cooldownBaseMs: COOLDOWN_BASE_MS,
+      cooldownMaxMs: COOLDOWN_MAX_MS,
       cooldownUntil: state.cooldownUntil ? new Date(state.cooldownUntil).toISOString() : null,
       cooldownRemainingMs: Math.max(0, state.cooldownUntil - Date.now()),
       cooldownReason: state.cooldownReason,
@@ -1101,10 +1569,19 @@ export async function testWarpPool() {
     return { ok: false, status: 500, error: state.lastError || "WARP tunnel not ready", elapsedMs: Date.now() - startedAt };
   }
   const active = activeTunnel();
-  const dialable = await socksProbe({ port: active?.port || BASE_PORT, timeoutMs: 3000 });
-  return dialable
-    ? { ok: true, status: 200, statusText: "OK", elapsedMs: Date.now() - startedAt }
-    : { ok: false, status: 500, error: "WARP SOCKS5 port not dialable", elapsedMs: Date.now() - startedAt };
+  const port = active?.port || BASE_PORT;
+  const dialable = await socksProbe({ port, timeoutMs: 3000 });
+  if (!dialable) {
+    return { ok: false, status: 500, error: "WARP SOCKS5 port not dialable", elapsedMs: Date.now() - startedAt };
+  }
+  // Readiness proof: the tunnel must actually carry TLS traffic as WARP.
+  const proof = await probeEgressIdentity(port, { timeoutMs: 4000 });
+  if (!proof || proof.warp !== "on") {
+    return { ok: false, status: 500, error: "WARP egress trace failed (warp!=on)", elapsedMs: Date.now() - startedAt };
+  }
+  state.lastIp = proof.ip;
+  state.lastEgressIdentity = proof.identity || null;
+  return { ok: true, status: 200, statusText: "OK", ip: proof.ip, colo: proof.colo, burned: proof.burned, elapsedMs: Date.now() - startedAt };
 }
 
 // ─── Retry policy (pure helpers; consumed by the chat loop hook) ──────────
@@ -1143,6 +1620,13 @@ export function shouldTripCircuit(limitStreak, threshold = LIMIT_STREAK_THRESHOL
   return Number(limitStreak) >= Number(threshold) && Number(threshold) > 0;
 }
 
+/** Exponential backoff for the open circuit: level 1 = base, then doubling,
+ *  capped at the configured maximum (10 minutes by default). */
+export function cooldownForLevel(level, base = COOLDOWN_BASE_MS, max = COOLDOWN_MAX_MS) {
+  const n = Math.max(1, Number(level) || 1);
+  return Math.min(base * Math.pow(2, n - 1), max);
+}
+
 function healthPath() {
   return path.join(getWarpDir(), "health.json");
 }
@@ -1156,11 +1640,26 @@ function loadHealth() {
   try {
     const parsed = JSON.parse(fs.readFileSync(healthPath(), "utf8"));
     const until = Number(parsed?.cooldownUntil) || 0;
-    if (until > Date.now()) {
+    if (until > 0) {
       state.cooldownUntil = until;
       state.cooldownReason = typeof parsed.cooldownReason === "string" ? parsed.cooldownReason : null;
     }
+    state.cooldownLevel = Math.min(MAX_COOLDOWN_LEVEL, Number(parsed?.cooldownLevel) || 0);
+    state.probesUsed = Number(parsed?.probesUsed) || 0;
     state.epochLimitCount = Number(parsed?.epochLimitCount) || 0;
+    // Burned identities survive a restart: without them a hop would happily
+    // hand out the same spent /64 again.
+    if (Array.isArray(parsed?.burned)) {
+      for (const entry of parsed.burned) {
+        if (typeof entry?.identity === "string" && entry.identity && entry.at) {
+          state.burnedIps.set(entry.identity, {
+            at: Number(entry.at) || 0,
+            reason: String(entry.reason || "free-limit"),
+            until: Number(entry.until) || 0,
+          });
+        }
+      }
+    }
     if (parsed?.outcomes && typeof parsed.outcomes === "object") {
       state.outcomes = {
         ok: Number(parsed.outcomes.ok) || 0,
@@ -1178,10 +1677,17 @@ function saveHealth() {
     try {
       const dir = getWarpDir();
       fs.mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      const burned = [...state.burnedIps.entries()]
+        .filter(([identity, entry]) => burnedExpiresAt(identity, entry.at, entry.until) > now)
+        .map(([identity, entry]) => ({ identity, at: entry.at, reason: entry.reason, until: entry.until || 0 }));
       fs.writeFileSync(healthPath(), JSON.stringify({
         cooldownUntil: state.cooldownUntil,
         cooldownReason: state.cooldownReason,
+        cooldownLevel: state.cooldownLevel,
+        probesUsed: state.probesUsed,
         epochLimitCount: state.epochLimitCount,
+        burned,
         outcomes: state.outcomes,
         updatedAt: new Date().toISOString(),
       }, null, 2));
@@ -1191,17 +1697,40 @@ function saveHealth() {
   return healthSaving;
 }
 
-function recordLimitedOutcome(status, logApi) {
+const MAX_COOLDOWN_LEVEL = Math.max(1, Math.ceil(Math.log2(Math.max(2, COOLDOWN_MAX_MS / COOLDOWN_BASE_MS))) + 1);
+
+function openCircuit(logApi, reason) {
+  // Cap the level: once the wait has reached the ceiling, further levels add no
+  // information (and the persisted integer would otherwise grow unbounded).
+  state.cooldownLevel = Math.min(MAX_COOLDOWN_LEVEL, Math.max(1, state.cooldownLevel + 1));
+  const wait = cooldownForLevel(state.cooldownLevel);
+  state.cooldownUntil = Date.now() + wait;
+  state.cooldownReason = reason;
+  state.probesUsed = 0;
+  (logApi?.warn || log)("WARP", `circuit open: ${reason}; pausing hops for ${Math.round(wait / 1000)}s (backoff level ${state.cooldownLevel})`);
+}
+
+function recordLimitedOutcome(status, logApi, { probe = false, identity = null, until = 0 } = {}) {
   loadHealth();
+  // Burn the identity that just got refused so no later hop reuses its /64.
+  // NOTE: this must be the identity the refused request was routed through —
+  // after a hop state.lastEgressIdentity already points at the NEW tunnel.
+  if (identity) burnEgressIdentity(identity, `limit ${status ?? "?"}`, Date.now(), until);
   state.outcomes.limited += 1;
   state.outcomes.lastAt = new Date().toISOString();
   state.outcomes.lastStatus = status ?? null;
+  if (probe) {
+    // Half-open probe: one fresh identity still rejected — re-open the circuit
+    // straight away with the next backoff level instead of burning a streak.
+    state.epochLimitCount = 0;
+    openCircuit(logApi, `probe identity still limited (${status})`);
+    return saveHealth();
+  }
   state.epochLimitCount += 1;
   if (shouldTripCircuit(state.epochLimitCount)) {
-    state.cooldownUntil = Date.now() + COOLDOWN_MS;
-    state.cooldownReason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
+    const reason = `upstream still limited after ${state.epochLimitCount} fresh WARP identities`;
     state.epochLimitCount = 0;
-    (logApi?.warn || log)("WARP", `circuit open: ${state.cooldownReason}; pausing hops for ${Math.round(COOLDOWN_MS / 1000)}s`);
+    openCircuit(logApi, reason);
   }
   return saveHealth();
 }
@@ -1214,6 +1743,8 @@ function recordOkOutcome() {
   state.epochLimitCount = 0;
   state.cooldownUntil = 0;
   state.cooldownReason = null;
+  state.cooldownLevel = 0;
+  state.probesUsed = 0;
   return saveHealth();
 }
 
@@ -1225,25 +1756,56 @@ function recordOkOutcome() {
 export async function maybeHopRetry(credentials, result, hopsUsed, logApi = null) {
   const decision = evaluateHopDecision(credentials, result, hopsUsed, state.epoch);
   if (!decision.shouldHop && !decision.retry) return false;
+  // The gateway sends retry-after with the free-limit 429: that is the exact
+  // moment its bucket reopens, so a burn uses it instead of the daily reset.
+  const retryAfterUntil = parseRetryAfterMs(result?.response?.headers);
   if (decision.retry) {
     (logApi?.debug || logApi?.warn || log)("WARP", `limit (${result?.status}) on ${credentials?.connectionName || "noauth"}: egress already rotated, retrying on the fresh identity`);
+    // The refused request was routed through the previous identity: burn it so
+    // no later hop hands its /64 out again.
+    burnEgressIdentity(routedIdentity(credentials), `limit ${result?.status ?? "?"}`, Date.now(), retryAfterUntil);
     return "rotated";
   }
   // Health/cooldown: do not keep creating WARP devices while the upstream free
   // lane rejects every fresh identity. The request fails fast with its 429.
   loadHealth();
-  if (state.cooldownUntil > Date.now()) {
-    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - Date.now()) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
+  const now = Date.now();
+  if (state.cooldownUntil > now) {
+    (logApi?.warn || log)("WARP", `cooldown active (${Math.max(0, Math.round((state.cooldownUntil - now) / 1000))}s left): skipping hop — ${state.cooldownReason || "upstream limited"}`);
     return false;
   }
+  // Cooldown expired → half-open: spend a small probe budget (HALF_OPEN_PROBES
+  // fresh identities) instead of the whole 6-identity streak. If every probe is
+  // rejected, re-open with the next backoff level.
+  const refusedIdentity = routedIdentity(credentials);
+  const halfOpen = state.cooldownUntil > 0;
   try {
     const name = credentials?.connectionName || credentials?.connectionId || "noauth";
-    (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}`);
-    const outcome = await hop();
-    if (outcome?.ok !== true) return false;
-    await recordLimitedOutcome(result?.status, logApi);
+    // Reserve the probe slot BEFORE awaiting the hop: two concurrent 429s both
+    // passing the budget check would otherwise spend 4 probes for a budget of 3.
+    // If the reservation itself fails, the racing request consumed the budget —
+    // re-open the circuit instead of hopping anyway.
+    if (halfOpen && !reserveProbeSlot(state, HALF_OPEN_PROBES)) {
+      (logApi?.warn || log)("WARP", `half-open budget spent (${state.probesUsed}/${HALF_OPEN_PROBES} probes, still limited ${result?.status}): re-opening circuit`);
+      await recordLimitedOutcome(result?.status, logApi, { probe: true, identity: refusedIdentity, until: retryAfterUntil });
+      return false;
+    }
+    const probeLabel = halfOpen ? ` (half-open probe ${state.probesUsed}/${HALF_OPEN_PROBES})` : "";
+    (logApi?.warn || log)("WARP", `limit (${result?.status}) on ${name}, hop ${Number(hopsUsed) + 1}/${decision.maxHops}${probeLabel}`);
+    // Burn the identity that was refused BEFORE the hop replaces it.
+    if (refusedIdentity) burnEgressIdentity(refusedIdentity, `limit ${result?.status ?? "?"}`, Date.now(), retryAfterUntil);
+    const outcome = await hop({ checkCooldown: true });
+    if (outcome?.ok !== true) {
+      // The hop did not run (e.g. the circuit opened while it was queued): give
+      // the reserved probe slot back.
+      if (halfOpen) releaseProbeSlot(state);
+      return false;
+    }
+    if (halfOpen) await saveHealth();
+    await recordLimitedOutcome(result?.status, logApi, { identity: refusedIdentity, until: retryAfterUntil });
     return "hopped";
   } catch (error) {
+    if (halfOpen) releaseProbeSlot(state);
     (logApi?.warn || log)("WARP", `hop failed: ${String(error?.message || error)}`);
     return false;
   }
@@ -1272,24 +1834,38 @@ export const __test__ = {
   BINARIES,
   WARP_ENDPOINTS,
   PORTS,
-  RACE_WIDTH,
   reservePorts,
-  getWarpDir,
-  accountPath,
-  profilePath,
+  parseWireproxyProcesses,
   parseWireguardProfile,
   profileFromRegistration,
   buildWireproxyConfig,
   generateX25519Keypair,
   extractFromTarGz,
-  socksProbe,
+  canonicalEgressIdentity,
+  nextFreeReset,
+  burnedExpiresAt,
+  burnEgressIdentity,
+  isBurnedIp,
+  rankWarpEndpoints,
+  portFromProxyUrl,
+  parseRetryAfterMs,
+  queuedHopBlocked,
+  reserveProbeSlot,
+  releaseProbeSlot,
+  validWarpEndpoint,
+  DEFAULT_WARP_ENDPOINTS,
   evaluateHopDecision,
   isLimitLike,
   sameBlock,
   shouldTripCircuit,
+  cooldownForLevel,
+  MAX_COOLDOWN_LEVEL,
+  COOLDOWN_BASE_MS,
+  COOLDOWN_MAX_MS,
+  HALF_OPEN_PROBES,
   healthPath,
   loadHealth,
+  saveHealth,
   LIMIT_STREAK_THRESHOLD,
-  COOLDOWN_MS,
   state,
 };

@@ -126,17 +126,32 @@ export default [
       {
         "find": "  const connectionId = credentials?.connectionId || credentials?.id;\n  if (connectionId) return `opencode:conn:${String(connectionId).slice(0, 128)}`;\n",
         "mode": "replace",
-        "insert": "  const connectionId = credentials?.connectionId || credentials?.id;\n  // diepxuan: include the WARP egress epoch so a request retried after a 429\n  // egress hop mints a fresh x-opencode-session instead of reusing the one the\n  // burnt identity was metered against.\n  if (connectionId) return `opencode:conn:${String(connectionId).slice(0, 128)}:w${Number(credentials?.providerSpecificData?.warpEpoch) || 0}`;\n"
-      }
-    ]
-  },
-  {
-    "file": "open-sse/executors/opencode.js",
-    "edits": [
+        "insert": "  const connectionId = credentials?.connectionId || credentials?.id;\n  // diepxuan: key the stable session by the WARP egress epoch (429 hop).\n  if (connectionId) return `opencode:conn:${String(connectionId).slice(0, 128)}:w${Number(credentials?.providerSpecificData?.warpEpoch) || 0}`;\n"
+      },
       {
         "find": "  const hinted = incoming || normalizeSession(providerSessionId);\n  if (hinted) return translateSessionId(hinted, clientTool);\n",
         "mode": "replace",
-        "insert": "  const hinted = incoming || normalizeSession(providerSessionId);\n  // diepxuan: a translated session is memoized per conversation, so key it by\n  // the WARP egress epoch too — after a 429 hop the retry starts a fresh one.\n  const warpSuffix = `:w${Number(credentials?.providerSpecificData?.warpEpoch) || 0}`;\n  if (hinted) return translateSessionId(hinted, `${clientTool}${warpSuffix}`);\n"
+        "insert": "  const hinted = incoming || normalizeSession(providerSessionId);\n  // diepxuan: translated sessions are memoized per conversation -> key by epoch too.\n  const warpSuffix = `:w${Number(credentials?.providerSpecificData?.warpEpoch) || 0}`;\n  if (hinted) return translateSessionId(hinted, `${clientTool}${warpSuffix}`);\n"
+      },
+      {
+        "find": "  const native = nativeSession(headers);\n  if (native) return native;\n",
+        "mode": "replace",
+        "insert": "  const native = nativeSession(headers);\n  // diepxuan: #76178 — free quota follows x-opencode-session, and neither the\n  // desktop nor the CLI re-mints after a 429. Resolve through the fork store: \n  // unchanged at epoch 0, fresh id once retired or after a WARP hop.\n  if (native) return resolveNativeSession(native, credentials?.providerSpecificData?.warpEpoch);\n"
+      },
+      {
+        "find": "function bodyHasSessionHints(body) {\n",
+        "mode": "before",
+        "insert": "// diepxuan: client native x-opencode-session ids -> the id the router sends\n// instead (minted on a 429 retire or a WARP epoch change; epoch 0 keeps it).\nconst nativeOpencodeSessions = new Map();\nconst MAX_NATIVE_SESSIONS = 1000;\n\nfunction nativeSessionEntry(nativeId, warpEpoch, advance) {\n  const epoch = Number(warpEpoch) || 0;\n  let entry = nativeOpencodeSessions.get(nativeId);\n  if (entry && Date.now() - entry.lastUsed > MEMORY_CONFIG.sessionTtlMs) {\n    nativeOpencodeSessions.delete(nativeId);\n    entry = undefined;\n  }\n  if (entry && !advance && entry.epoch === epoch) {\n    entry.lastUsed = Date.now();\n    return entry;\n  }\n  if (!entry) {\n    if (epoch === 0 && !advance) return null;\n    entry = { sessionId: \u0022\u0022, epoch, lastUsed: Date.now() };\n    if (nativeOpencodeSessions.size >= MAX_NATIVE_SESSIONS) {\n      nativeOpencodeSessions.delete(nativeOpencodeSessions.keys().next().value);\n    }\n    nativeOpencodeSessions.set(nativeId, entry);\n  }\n  entry.sessionId = generateSessionId();\n  entry.epoch = epoch;\n  entry.lastUsed = Date.now();\n  return entry;\n}\n\nfunction resolveNativeSession(nativeId, warpEpoch) {\n  const entry = nativeSessionEntry(nativeId, warpEpoch, false);\n  return entry ? entry.sessionId : nativeId;\n}\n\nfunction retireNativeSession(nativeId, warpEpoch) {\n  return nativeSessionEntry(nativeId, warpEpoch, true).sessionId;\n}\n\n"
+      },
+      {
+        "find": "    for (let attempt = 1; ; attempt++) {\n      const result = await run();\n",
+        "mode": "replace",
+        "insert": "    let sessionRetiredOn429 = false;\n    for (let attempt = 1; ; attempt++) {\n      const result = await run();\n"
+      },
+      {
+        "find": "      if (rejection === \"session\") {\n        // A client-supplied native session is not ours to replace; this only\n        // drops ids we minted, so the next request starts on a fresh one.\n        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {\n          args.log?.debug?.(\"SESSION\", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);\n        }\n        return result;\n      }\n",
+        "mode": "replace",
+        "insert": "      if (rejection === \"session\") {\n        // A client-supplied native session is not ours to replace; this only\n        // drops ids we minted, so the next request starts on a fresh one.\n        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {\n          args.log?.debug?.(\"SESSION\", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);\n          return result;\n        }\n        // diepxuan: #76178 — the desktop/CLI never mints a new session on a 429,\n        // so a refused native id stays blocked. Retire it (later requests with\n        // that id reuse the mapping) and replay once on the fresh id. 403 is a\n        // tier gate, not a spent session; a credential without routing metadata\n        // is a bare unit fixture.\n        const refusedNative = nativeSession(credentials?.rawHeaders || {});\n        if (\n          refusedNative\n          && credentials?.providerSpecificData\n          && Number(result.response?.status) === 429\n          && !sessionRetiredOn429\n        ) {\n          credentials[SESSION_FIELD] = retireNativeSession(refusedNative, credentials.providerSpecificData.warpEpoch);\n          sessionRetiredOn429 = true;\n          args.log?.debug?.(\"SESSION\", \"OpenCode 429: minted a fresh x-opencode-session, replaying the request\");\n          result.response.body?.cancel?.().catch?.(() => {});\n          continue;\n        }\n        return result;\n      }\n"
       }
     ]
   },

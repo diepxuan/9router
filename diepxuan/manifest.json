@@ -79,7 +79,8 @@
         "diepxuan/scripts/dev.sh",
         "next.config.mjs",
         "scripts/sync.sh",
-        "diepxuan/docs/UPDATE-2026-12-26.md"
+        "diepxuan/docs/UPDATE-2026-12-26.md",
+        "diepxuan/docs/UPDATE-2026-12-27.md"
       ]
     },
     {
@@ -166,12 +167,13 @@
     },
     {
       "id": "warp-egress-hop",
-      "description": "OpenCode free-tier 429 bypass: userspace Cloudflare WARP tunnel pools (native WARP device registration + wireproxy SOCKS5), blue-green /64 egress hop, retry-same-request on limit error, per-request hop budget + session epoch reset, racing endpoints, pool health/circuit breaker cooldown.",
+      "description": "OpenCode free-tier 429 bypass: userspace Cloudflare WARP tunnel pools (device registration + wireproxy SOCKS5), blue-green egress hop and retry on limit, health/cooldown circuit, session epoch reset.",
       "overlayFiles": [
         "open-sse/diepxuan/warp/index.js",
-        "tests/unit/warp-hop.test.mjs",
         "src/app/api/warp/status/route.js",
-        "src/app/api/warp/hop/route.js"
+        "src/app/api/warp/hop/route.js",
+        "tests/unit/warp-hop.test.mjs",
+        "tests/unit/opencode-session-mint-on-429.test.js"
       ],
       "documentedFiles": [
         "src/lib/network/connectionProxy.js",
