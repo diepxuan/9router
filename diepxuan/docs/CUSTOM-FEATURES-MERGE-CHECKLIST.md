@@ -208,10 +208,9 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - **Kiểm tra client (OpenCode desktop/CLI v2.6.7, Bearer public)**: **không** Mint session mới khi 429. `QuotaExceeded.isRetryable = retryHint(http) ?? false` → `FreeUsageLimitError` không retry; `to-session-error.ts` chỉ hiện "Free usage limit reached..."; capture live CLI: 1 `ses_...` mỗi lần chạy, 429 là dừng (exit 1), không gọi lại. Issue upstream **#76178** xác nhận: quota free tính theo affinity `x-opencode-session`, session bị chặn thì bị chặn mãi; workaround duy nhất = root session mới (**fix phía client chưa có upstream**). Desktop comment: `retry-after` bị jitter nên không phải reset time.
 - **Lỗ hổng router**: `resolveOpencodeSession` trả nguyên `x-opencode-session` native; nhánh 429 chỉ gọi `forgetOpencodeSession` (hàm này chỉ xoá id router tự mint) → client gửi session native (desktop luôn gửi) thì router không bao giờ mint session mới; `warpEpoch` không áp cho session native.
 - **Sửa (hook, file đích `open-sse/executors/opencode.js`)**:
-  - `retiredOpencodeSessions` (Map bounded 1000, TTL 2h): native id bị 429 → mapping sang session `ses_...` mới; `resolveOpencodeSession` ưu tiên mapping này, nên mọi request sau (client vẫn gửi id cũ) dùng session mới.
-  - `execute()`: 429 → `retireOpencodeSession` → `credentials._opencodeSession = id mới` → `continue`; cờ `sessionRetiredOn429` chặn replay quá 1 lần; replacement bị 429 tiếp thì mapping advance, trả 429 như cũ.
+  - `nativeOpencodeSessions` (Map bounded 1000, TTL 2h, epoch-aware): `resolveNativeSession` giữ nguyên id native ở epoch 0 khi chưa retire, trả id đã mint cho mapping cùng epoch, mint id mới khi đổi `warpEpoch` (sau hop WARP); `retireNativeSession` luôn mint id mới (advance nếu replacement cũng bị 429).
+  - `execute()`: 429 → `retireNativeSession` → `credentials._opencodeSession = id mới` → `continue`; cờ `sessionRetiredOn429` chặn replay quá 1 lần; session mới cũng 429 thì trả 429 như cũ.
   - Gate: chỉ `status === 429` (403 `FreeTierError` là tier gate), có `providerSpecificData`, và `nativeSession(rawHeaders)` tồn tại (credential trần của unit test upstream giữ hành vi cũ).
-  - `epochScopedNativeSession(native, epoch)`: session native xoay theo `warpEpoch` (> 0) — sau hop egress dùng session mới của epoch mới; epoch 0 giữ id native.
 - Test: `diepxuan/overlay/tests/unit/opencode-session-mint-on-429.test.js` (7 test); 45/45 pass gồm 13 `opencode-overload-retry` + 25 `opencode-session` (không phá test upstream).
 - Tài liệu chi tiết: `diepxuan/docs/UPDATE-2026-12-27.md`.
 
