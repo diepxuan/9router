@@ -16,7 +16,7 @@
 
 | Feature | File chính |
 |---|---|
-| AIHubMix / ZenMux / LLMGateway / FreeAI (fork-only, upstream chưa có) | `open-sse/diepxuan/registry/aihubmix.js`, `zenmux.js`, `llmgateway.js`, `freeai.js` |
+| AIHubMix / ZenMux / LLMGateway / FreeAI / FPT AI Factory (fork-only, upstream chưa có) | `open-sse/diepxuan/registry/aihubmix.js`, `zenmux.js`, `llmgateway.js`, `freeai.js`, `fpt.js` |
 | FreeAI capabilities (context window thật từ `/models`) | `open-sse/providers/capabilities.js` (`PROVIDER_CAPABILITIES["freeai"]`) |
 | Agnes image models | `open-sse/diepxuan/registry/agnes.js`, `open-sse/handlers/imageProviders/index.js` |
 | NVIDIA free catalog (refresh + remove EOL) | `open-sse/diepxuan/registry/nvidia.js` |
@@ -223,6 +223,14 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Sửa (hook → `open-sse/executors/opencode.js`): `nativeOpencodeSessions` epoch-aware (bounded 1000, TTL 2h) — `resolveNativeSession` giữ id ở epoch 0, mint mới khi retire hoặc đổi `warpEpoch`; `retireNativeSession` mint id mới; `execute()` 429 → retire → thay `_opencodeSession` → replay **1 lần** (`sessionRetiredOn429`). Gate: native session + `providerSpecificData` + `status === 429` (403 tier gate; credential trần giữ hành vi upstream).
 - Test: `diepxuan/overlay/tests/unit/opencode-session-mint-on-429.test.js` (7 test); 45/45 pass gồm 13 `opencode-overload-retry` + 25 `opencode-session`.
 - Chi tiết: `diepxuan/docs/UPDATE-2026-12-27.md`.
+
+### 2026-12-27 — Thêm provider FPT AI Factory (mkp-api.fptcloud.com)
+
+- Registry fork layer: `open-sse/diepxuan/registry/fpt.js` — `id: fpt`, `alias: fpt`, `uiAlias: fpt`, `category: apikey`, OpenAI-compatible (Bearer key), `passthroughModels: true`, `modelsFetcher` `/v1/models`.
+- Base URL `https://mkp-api.fptcloud.com` (OpenAI-compatible) — xác nhận `GET /v1/models` trả 401 khi thiếu key; catalogue thật nằm sau account API nên list tĩnh chỉ là seed (`glm-5.4`, `Qwen4-35B-A3B`) và `passthroughModels` nhận mọi id tài khoản có.
+- Wiring: `d5` append trong `providers/registry/index.js` (hook `registry.mjs`), case `fpt` trong `testUtils` key test (`auto-clean.mjs`), `PROVIDER_CAPABILITIES["fpt"]` (glm-5.4: tools/reasoning 200k; Qwen4-35B-A3B: 131k).
+- Test: `tests/unit/fpt-provider.test.mjs` (3 test).
+- Nguồn: https://marketplace.fptcloud.com/en/models/glm-5.4 (snippet OpenAI client của Sếp) — nội dung marketplace là external, chỉ dùng làm thông tin endpoint/model.
 
 ## Ghi chú merge/rebase
 

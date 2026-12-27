@@ -30,12 +30,12 @@ export default [
       {
         "find": "import p161 from \"./chatgpt.js\";\n",
         "mode": "after",
-        "insert": "// DiepXuan fork-only providers (not present upstream)\nimport d1 from \"../../diepxuan/registry/zenmux.js\";\nimport d2 from \"../../diepxuan/registry/aihubmix.js\";\nimport d3 from \"../../diepxuan/registry/llmgateway.js\";\nimport d4 from \"../../diepxuan/registry/freeai.js\";\n"
+        "insert": "// DiepXuan fork-only providers (not present upstream)\nimport d1 from \"../../diepxuan/registry/zenmux.js\";\nimport d2 from \"../../diepxuan/registry/aihubmix.js\";\nimport d3 from \"../../diepxuan/registry/llmgateway.js\";\nimport d4 from \"../../diepxuan/registry/freeai.js\";\nimport d5 from \"../../diepxuan/registry/fpt.js\";\n"
       },
       {
         "find": "  p161,\n];",
         "mode": "replace",
-        "insert": "  p161,\n  d1,\n  d2,\n  d3,\n  d4,\n];"
+        "insert": "  p161,\n  d1,\n  d2,\n  d3,\n  d4,\n  d5,\n];"
       }
     ]
   },
@@ -105,7 +105,7 @@ export default [
       {
         "find": "PROVIDER_CAPABILITIES[\"sensenova-intl\"] = {\n  \"sensenova-6.8-flash\": SENSENOVA_INTL_CHAT,\n  \"sensenova-6.8-flash-lite\": SENSENOVA_INTL_CHAT,\n  \"sensenova-6.7-flash-lite\": SENSENOVA_INTL_CHAT,\n};\n",
         "mode": "after",
-        "insert": "\n// FreeAI (freeai.com) publishes its own context windows in /models; mirror them\n// here so /v1/models and the dashboard emit the real window per model.\nPROVIDER_CAPABILITIES[\"freeai\"] = {\n  \"auto/coding:free\": { contextWindow: 128000, maxOutput: 64000 },\n  \"auto/chat:free\": { contextWindow: 128000, maxOutput: 64000 },\n  \"auto/reasoning:free\": { reasoning: true, contextWindow: 128000, maxOutput: 64000 },\n  \"cheaperinference/nemotron-3.5-lightning-free\": { reasoning: true, contextWindow: 1000000, maxOutput: 64000 },\n  \"cheaperinference/glyph-cluster\": { contextWindow: 256000, maxOutput: 64000 },\n  \"cheaperinference/beam-contributor\": { contextWindow: 1048576, maxOutput: 64000 },\n  \"cheaperinference/flint-v1.1\": { contextWindow: 262144, maxOutput: 64000 },\n  \"cheaperinference/toolcall\": { tools: true, contextWindow: 1000000, maxOutput: 64000 },\n};\n"
+        "insert": "\n// FreeAI (freeai.com) publishes its own context windows in /models; mirror them\n// here so /v1/models and the dashboard emit the real window per model.\nPROVIDER_CAPABILITIES[\"freeai\"] = {\n  \"auto/coding:free\": { contextWindow: 128000, maxOutput: 64000 },\n  \"auto/chat:free\": { contextWindow: 128000, maxOutput: 64000 },\n  \"auto/reasoning:free\": { reasoning: true, contextWindow: 128000, maxOutput: 64000 },\n  \"cheaperinference/nemotron-3.5-lightning-free\": { reasoning: true, contextWindow: 1000000, maxOutput: 64000 },\n  \"cheaperinference/glyph-cluster\": { contextWindow: 256000, maxOutput: 64000 },\n  \"cheaperinference/beam-contributor\": { contextWindow: 1048576, maxOutput: 64000 },\n  \"cheaperinference/flint-v1.1\": { contextWindow: 262144, maxOutput: 64000 },\n  \"cheaperinference/toolcall\": { tools: true, contextWindow: 1000000, maxOutput: 64000 },\n};\n// FPT AI Factory (marketplace.fptcloud.com). Unknown windows stay uncapped\n// (passthroughModels pulls the account catalogue); only the seed ids are listed.\nPROVIDER_CAPABILITIES[\"fpt\"] = {\n  \"glm-5.4\": { tools: true, reasoning: true, contextWindow: 200000, maxOutput: 64000 },\n  \"Qwen4-35B-A3B\": { tools: true, contextWindow: 131072, maxOutput: 32768 },\n};\n"
       }
     ]
   }
