@@ -85,6 +85,18 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # The publish above goes to the rolling `beta` tag (npm refuses to publish a
+      # prerelease under `latest`). Promote the version just published to `latest`
+      # so a `npm i -g @diepxuan/9router` picks up the fresh build; the previous
+      # version stays reachable under `beta`.
+      - name: Point latest at the published build
+        working-directory: cli
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          npm dist-tag add "@diepxuan/9router@${VERSION}" latest
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       # Restore the checkout (undo the overlay) even if a build/publish step
       # failed, so later steps and the runner's post-job cleanup see a clean tree.
       - name: Restore checkout (remove overlay)
