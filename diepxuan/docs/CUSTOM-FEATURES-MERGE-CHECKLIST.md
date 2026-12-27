@@ -199,7 +199,7 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 ### 2026-12-27 — allowedDevOrigins thêm `9router.diepxuan.io.vn`
 
 - Thêm `9router.diepxuan.io.vn` vào `allowedDevOrigins` (hook `registry.mjs`, file đích `next.config.mjs`), giữ nguyên `localhost`, `9router.diepxuan.corp`, `10.0.0.101`.
-- Kiểm chứng wildcard của Next.js (`isCsrfOriginAllowed` trong `next/dist/server/app-render/csrf-protection.js`): `9router.diepxuan.*` khớp cả `.corp` và `.io.vn` nhưng **cũng khớp `9router.diepxuan.evil.com`** → không dùng wildcard, liệt kê tường minh để giữ allowlist chặt; `9router.diepxuan.**` **không hoạt động** (Next chỉ cho `**` đứng đầu pattern).
+- Kiểm chứng wildcard của Next.js (`isCsrfOriginAllowed` trong `next/dist/server/app-render/csrf-protection.js`): `9router.diepxuan.*` chỉ khớp **đúng một label** (`.corp`, `.com`) nên **không** khớp `.io.vn` (hai label) — vẫn phải liệt kê tường minh; `9router.diepxuan.**` **không hoạt động** (Next chỉ cho `**` ở đầu pattern); `*.diepxuan.io.vn` / `**.diepxuan.io.vn` khớp `.io.vn` nhưng rộng hơn cần thiết nên không dùng.
 - Kiểm chứng live trước khi sửa: `Origin: http://9router.diepxuan.io.vn:3000` trên dev asset bị 403 `Unauthorized`, trong khi `.corp` và `10.0.0.101` trả 404 (đã qua origin gate).
 
 ## Ghi chú merge/rebase
