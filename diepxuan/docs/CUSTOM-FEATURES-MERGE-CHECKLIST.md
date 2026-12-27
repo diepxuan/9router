@@ -77,7 +77,7 @@ Smoke test: chạy Codex CLI qua một provider Chat, yêu cầu sửa file; con
 |---|---|
 | Feature flag `DIEPXUAN_ENABLED` / `DIEPXUAN_SAFE_MODE` | `src/diepxuan/shared/config/flags.js` |
 | dev.sh + `dev.mjs` + unit `9router-dev.service` + rollback inject | `diepxuan/scripts/dev.sh`, `dev.mjs`, `inject.mjs` |
-| next.config allowedDevOrigins (`localhost`, `9router.diepxuan.corp`, `10.0.0.101`) | `next.config.mjs` |
+| next.config allowedDevOrigins (`localhost`, `9router.diepxuan.corp`, `9router.diepxuan.io.vn`, `10.0.0.101`) | `next.config.mjs` |
 | Fork local-only paths trong `.gitignore` (`memory/`, `.openclaw/`, `scripts/sync.sh`) | `.gitignore` |
 | CI/CD pipeline (check → inject → build app → build CLI → publish → restore) | `.github/workflows/build-and-deploy.yml` |
 | Governance files | `diepxuan/governance/*.md` |
@@ -202,6 +202,12 @@ Xoá 6 file UI/route console-log + 5 chỗ sót (hook, manifest, test tracker). 
 - Sửa 2026-12-26: hook `noteWarpSuccess` bị inject sau `return` (code chết) → đổi anchor thành replace để chạy trước `if (result.success) return result.response;`; test unit cô lập `DATA_DIR` để không ghi đè `health.json` thật.
 - Quan sát 2026-12-26: upstream siết free lane toàn cầu — chính CLI OpenCode v2.6.7, mọi model free (9/9), mọi egress (host NAT, 16 account WARP mới, WARP IPv4/IPv6, Tor, các máy LAN) đều 429; circuit breaker giữ cho router không đốt thêm identity trong giai đoạn này.
 - Ghi chú: `WARP_REGISTER_RELAY` và `WARP_SOCKS_PORT` đọc từ env; pool `warp-egress` (`98699484-…`) đã tạo và gán cho `opencode` trong DB local.
+
+### 2026-12-27 — allowedDevOrigins thêm `9router.diepxuan.io.vn`
+
+- Thêm `9router.diepxuan.io.vn` vào `allowedDevOrigins` (hook `registry.mjs`, file đích `next.config.mjs`), giữ nguyên `localhost`, `9router.diepxuan.corp`, `10.0.0.101`.
+- Kiểm chứng wildcard của Next.js (`isCsrfOriginAllowed` trong `next/dist/server/app-render/csrf-protection.js`): `9router.diepxuan.*` chỉ khớp **đúng một label** (`.corp`, `.com`) nên **không** khớp `.io.vn` (hai label) — vẫn phải liệt kê tường minh; `9router.diepxuan.**` **không hoạt động** (Next chỉ cho `**` ở đầu pattern); `*.diepxuan.io.vn` / `**.diepxuan.io.vn` khớp `.io.vn` nhưng rộng hơn cần thiết nên không dùng.
+- Kiểm chứng live trước khi sửa: `Origin: http://9router.diepxuan.io.vn:3000` trên dev asset bị 403 `Unauthorized`, trong khi `.corp` và `10.0.0.101` trả 404 (đã qua origin gate).
 
 ### 2026-12-27 — Mint session mới khi 429 (kể cả session native của desktop)
 
